@@ -1,0 +1,385 @@
+/// CodeView Symbol Records parser (`SymRecordStream` and per-module symbol streams).
+///
+/// Decodes `[len: u16, kind: u16, body]` records with **zero heap allocations** via
+/// `@derive(Copy)` `SymbolIter` and `SymbolRecord.parse()`, supporting `S_PUB32`,
+/// `S_GDATA32`, `S_LDATA32`, `S_GPROC32`, `S_LPROC32`, `S_GPROC32_ID`, `S_LPROC32_ID`,
+/// `S_UDT`, `S_CONSTANT`, `S_OBJNAME`, `S_COMPILE3`, `S_LOCAL`, `S_GTHREAD32`,
+/// `S_LTHREAD32`, `S_PROCREF`, `S_LPROCREF`, `S_DATAREF`, `S_END`, `S_PROC_ID_END`,
+/// `S_INLINESITE_END`, and `Unknown(u16, [u8])`.
+namespace pdb_debug
+
+// ---------------------------------------------------------------------------
+// CodeView Symbol Kind Constants
+// ---------------------------------------------------------------------------
+
+pub const S_END: u16 = 0x0006u16
+pub const S_SKIP: u16 = 0x0007u16
+pub const S_ALIGN: u16 = 0x0402u16
+
+pub const S_ST_MAX: u16 = 0x1100u16
+pub const S_OBJNAME: u16 = 0x1101u16
+pub const S_THUNK32: u16 = 0x1102u16
+pub const S_BLOCK32: u16 = 0x1103u16
+pub const S_LABEL32: u16 = 0x1105u16
+pub const S_REGISTER: u16 = 0x1106u16
+pub const S_CONSTANT: u16 = 0x1107u16
+pub const S_UDT: u16 = 0x1108u16
+pub const S_LDATA32: u16 = 0x110Cu16
+pub const S_GDATA32: u16 = 0x110Du16
+pub const S_PUB32: u16 = 0x110Eu16
+pub const S_LPROC32: u16 = 0x110Fu16
+pub const S_GPROC32: u16 = 0x1110u16
+pub const S_LTHREAD32: u16 = 0x1112u16
+pub const S_GTHREAD32: u16 = 0x1113u16
+pub const S_UNAMESPACE: u16 = 0x1124u16
+pub const S_PROCREF: u16 = 0x1125u16
+pub const S_DATAREF: u16 = 0x1126u16
+pub const S_LPROCREF: u16 = 0x1127u16
+pub const S_EXPORT: u16 = 0x1138u16
+pub const S_COMPILE3: u16 = 0x113Cu16
+pub const S_LOCAL: u16 = 0x113Eu16
+pub const S_LPROC32_ID: u16 = 0x1146u16
+pub const S_GPROC32_ID: u16 = 0x1147u16
+pub const S_BUILDINFO: u16 = 0x114Cu16
+pub const S_INLINESITE_END: u16 = 0x114Eu16
+pub const S_PROC_ID_END: u16 = 0x114Fu16
+
+// `S_PUB32` public symbol flags (`CV_PUBSYMFLAGS_e`)
+pub const CVPSF_CODE: u32 = 0x0000_0001u32
+pub const CVPSF_FUNCTION: u32 = 0x0000_0002u32
+pub const CVPSF_MANAGED: u32 = 0x0000_0004u32
+pub const CVPSF_MSIL: u32 = 0x0000_0008u32
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc SymbolIter & SymbolRecord
+// ---------------------------------------------------------------------------
+
+/// One raw CodeView symbol record yielded by `SymbolIter`.
+@derive(Copy)
+pub struct SymbolRecord {
+    /// Byte offset of this record (including its 2-byte length prefix) in the symbol stream (`SymbolIndex`).
+    pub byte_offset: u32
+    /// 16-bit CodeView symbol discriminator (`S_*`).
+    pub kind: u16
+    /// Full record bytes `[kind: 2B, body...]` (excluding the preceding 2-byte `rec_len`).
+    pub raw: [u8]
+}
+
+/// Record body bytes after the 2-byte `kind` discriminator.
+@inline(always)
+pub fn SymbolRecord.body(r: SymbolRecord) -> [u8] {
+    r.raw[2u64..r.raw.len()]
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over CodeView symbol records.
+///
+/// Automatically skips `S_ALIGN` (`0x0402`) and `S_SKIP` (`0x0007`) padding records,
+/// matching `willglynn/pdb`'s `SymbolIter`.
+@derive(Copy)
+pub struct SymbolIter {
+    priv bytes: [u8]
+    priv pos: u64
+}
+
+/// Construct a `SymbolIter` over a raw symbol stream slice (e.g. Stream 5 `SymRecordStream`).
+@inline(always)
+pub fn SymbolIter.new(bytes: [u8]) -> SymbolIter {
+    SymbolIter { bytes, pos: 0u64 }
+}
+
+/// Move `SymbolIter` to a specific byte offset (`SymbolIndex`) within the symbol stream.
+@inline(always)
+pub fn SymbolIter.seek(mut it: SymbolIter, byte_offset: u32) {
+    let target: u64 = byte_offset.to_u64()
+    it.pos = if target <= it.bytes.len() { target } else { it.bytes.len() }
+}
+
+/// Advance `SymbolIter` to the next non-padding `SymbolRecord` (zero heap allocations).
+pub fn SymbolIter.next(mut it: SymbolIter) -> Option<SymbolRecord> fails { PdbError } {
+    let n: u64 = it.bytes.len()
+    while it.pos < n {
+        let start: u64 = it.pos
+        if n - start < 2u64 {
+            fail .InvalidSymbolRecord { offset: start, len: 0u16 }
+        }
+        let rec_len: u16 = std.bytes.load_u16_le(it.bytes, start)
+        if rec_len < 2u16 {
+            fail .InvalidSymbolRecord { offset: start, len: rec_len }
+        }
+        let body_start: u64 = start + 2u64
+        let rlen64: u64 = rec_len.to_u64()
+        if rlen64 > n - body_start {
+            fail .InvalidSymbolRecord { offset: start, len: rec_len }
+        }
+        let raw: [u8] = it.bytes[body_start..body_start + rlen64]
+        let kind: u16 = std.bytes.load_u16_le(raw, 0u64)
+        it.pos = body_start + rlen64
+        if kind == S_ALIGN || kind == S_SKIP {
+            continue
+        }
+        return .Some(SymbolRecord {
+            byte_offset: start.to_u32(),
+            kind,
+            raw,
+        })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Decoded SymbolData (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Decoded CodeView symbol record (zero heap allocations — names borrow from the stream).
+@derive(Copy)
+pub enum SymbolData {
+    /// `S_PUB32` (`0x110E`): public symbol (`flags` uses `CVPSF_*`).
+    Public {
+        pub flags: u32,
+        pub offset: u32,
+        pub section: u16,
+        pub name: [u8],
+    }
+    /// `S_GDATA32` (`0x110D`, `global=true`) / `S_LDATA32` (`0x110C`, `global=false`).
+    Data {
+        pub global: bool,
+        pub type_index: u32,
+        pub offset: u32,
+        pub section: u16,
+        pub name: [u8],
+    }
+    /// `S_GPROC32` (`0x1110`), `S_LPROC32` (`0x110F`), `S_GPROC32_ID` (`0x1147`), `S_LPROC32_ID` (`0x1146`).
+    Procedure {
+        pub global: bool,
+        pub is_id: bool,
+        pub parent: u32,
+        pub end: u32,
+        pub next: u32,
+        pub code_len: u32,
+        pub dbg_start: u32,
+        pub dbg_end: u32,
+        pub type_index: u32,
+        pub offset: u32,
+        pub section: u16,
+        pub flags: u8,
+        pub name: [u8],
+    }
+    /// `S_UDT` (`0x1108`): user-defined type typedef/alias symbol.
+    UserDefinedType { pub type_index: u32, pub name: [u8] }
+    /// `S_CONSTANT` (`0x1107`): compile-time constant symbol.
+    Constant { pub type_index: u32, pub value: NumericValue, pub name: [u8] }
+    /// `S_OBJNAME` (`0x1101`): module object file path.
+    ObjName { pub signature: u32, pub name: [u8] }
+    /// `S_COMPILE3` (`0x113C`): compiler identification, target CPU, and flags.
+    Compile3 {
+        pub language: u8,
+        pub flags: u16,
+        pub cpu_type: u16,
+        pub fe_major: u16,
+        pub fe_minor: u16,
+        pub fe_build: u16,
+        pub fe_qfe: u16,
+        pub be_major: u16,
+        pub be_minor: u16,
+        pub be_build: u16,
+        pub be_qfe: u16,
+        pub version_string: [u8],
+    }
+    /// `S_LOCAL` (`0x113E`): local variable / parameter symbol.
+    Local { pub type_index: u32, pub flags: u16, pub name: [u8] }
+    /// `S_GTHREAD32` (`0x1113`) / `S_LTHREAD32` (`0x1112`): thread-local storage variable.
+    ThreadStorage {
+        pub global: bool,
+        pub type_index: u32,
+        pub offset: u32,
+        pub section: u16,
+        pub name: [u8],
+    }
+    /// `S_PROCREF` (`0x1125`) / `S_LPROCREF` (`0x1127`): reference to module procedure.
+    ProcRef {
+        pub global: bool,
+        pub sum_name: u32,
+        pub sym_offset: u32,
+        pub module: u16,
+        pub name: [u8],
+    }
+    /// `S_DATAREF` (`0x1126`): reference to module data symbol.
+    DataRef {
+        pub sum_name: u32,
+        pub sym_offset: u32,
+        pub module: u16,
+        pub name: [u8],
+    }
+    /// `S_END` (`0x0006`): closes a procedure/block/thunk scope.
+    ScopeEnd
+    /// `S_PROC_ID_END` (`0x114F`): closes an ID-based procedure scope.
+    ProcIdEnd
+    /// `S_INLINESITE_END` (`0x114E`): closes an inline site scope.
+    InlineSiteEnd
+    /// Any other / unrecognized CodeView symbol kind.
+    Unknown { pub kind: u16, pub body: [u8] }
+}
+
+@inline(always)
+priv fn sym_check_avail(blen: u64, pos: u64, need: u64) fails { PdbError } {
+    if pos > blen || blen - pos < need {
+        fail .TruncatedFile {
+            offset: pos,
+            needed: need,
+            available: if pos < blen { blen - pos } else { 0u64 },
+        }
+    }
+}
+
+/// Decode a `SymbolRecord` into `SymbolData` with **zero heap allocations**.
+pub fn SymbolRecord.parse(rec: SymbolRecord) -> SymbolData fails { PdbError } {
+    let kind: u16 = rec.kind
+    let body: [u8] = rec.raw[2u64..rec.raw.len()]
+    let blen: u64 = body.len()
+
+    if kind == S_PUB32 {
+        sym_check_avail(blen, 0u64, 10u64)?
+        let flags: u32 = std.bytes.load_u32_le(body, 0u64)
+        let offset: u32 = std.bytes.load_u32_le(body, 4u64)
+        let section: u16 = std.bytes.load_u16_le(body, 8u64)
+        let name_res: ([u8], u64) = read_cstr_at(body, 10u64)?
+        return .Public { flags, offset, section, name: name_res.0 }
+    } else if kind == S_GDATA32 || kind == S_LDATA32 {
+        sym_check_avail(blen, 0u64, 10u64)?
+        let type_index: u32 = std.bytes.load_u32_le(body, 0u64)
+        let offset: u32 = std.bytes.load_u32_le(body, 4u64)
+        let section: u16 = std.bytes.load_u16_le(body, 8u64)
+        let name_res: ([u8], u64) = read_cstr_at(body, 10u64)?
+        return .Data {
+            global: kind == S_GDATA32,
+            type_index,
+            offset,
+            section,
+            name: name_res.0,
+        }
+    } else if kind == S_GPROC32
+        || kind == S_LPROC32
+        || kind == S_GPROC32_ID
+        || kind == S_LPROC32_ID
+    {
+        sym_check_avail(blen, 0u64, 35u64)?
+        let parent: u32 = std.bytes.load_u32_le(body, 0u64)
+        let end: u32 = std.bytes.load_u32_le(body, 4u64)
+        let next: u32 = std.bytes.load_u32_le(body, 8u64)
+        let code_len: u32 = std.bytes.load_u32_le(body, 12u64)
+        let dbg_start: u32 = std.bytes.load_u32_le(body, 16u64)
+        let dbg_end: u32 = std.bytes.load_u32_le(body, 20u64)
+        let type_index: u32 = std.bytes.load_u32_le(body, 24u64)
+        let offset: u32 = std.bytes.load_u32_le(body, 28u64)
+        let section: u16 = std.bytes.load_u16_le(body, 32u64)
+        let flags: u8 = body[34u64]
+        let name_res: ([u8], u64) = read_cstr_at(body, 35u64)?
+        return .Procedure {
+            global: kind == S_GPROC32 || kind == S_GPROC32_ID,
+            is_id: kind == S_GPROC32_ID || kind == S_LPROC32_ID,
+            parent,
+            end,
+            next,
+            code_len,
+            dbg_start,
+            dbg_end,
+            type_index,
+            offset,
+            section,
+            flags,
+            name: name_res.0,
+        }
+    } else if kind == S_UDT {
+        sym_check_avail(blen, 0u64, 4u64)?
+        let type_index: u32 = std.bytes.load_u32_le(body, 0u64)
+        let name_res: ([u8], u64) = read_cstr_at(body, 4u64)?
+        return .UserDefinedType { type_index, name: name_res.0 }
+    } else if kind == S_CONSTANT {
+        sym_check_avail(blen, 0u64, 6u64)?
+        let type_index: u32 = std.bytes.load_u32_le(body, 0u64)
+        let val_res: (NumericValue, u64) = parse_numeric_leaf(body, 4u64)?
+        let name_res: ([u8], u64) = read_cstr_at(body, val_res.1)?
+        return .Constant { type_index, value: val_res.0, name: name_res.0 }
+    } else if kind == S_OBJNAME {
+        sym_check_avail(blen, 0u64, 4u64)?
+        let signature: u32 = std.bytes.load_u32_le(body, 0u64)
+        let name_res: ([u8], u64) = read_cstr_at(body, 4u64)?
+        return .ObjName { signature, name: name_res.0 }
+    } else if kind == S_COMPILE3 {
+        // 1B lang + 3B flags (2B used + 1B unused) + 2B cpu + 8B fe_ver + 8B be_ver = 22B
+        sym_check_avail(blen, 0u64, 22u64)?
+        let language: u8 = body[0u64]
+        let flags: u16 = std.bytes.load_u16_le(body, 1u64)
+        let cpu_type: u16 = std.bytes.load_u16_le(body, 4u64)
+        let fe_major: u16 = std.bytes.load_u16_le(body, 6u64)
+        let fe_minor: u16 = std.bytes.load_u16_le(body, 8u64)
+        let fe_build: u16 = std.bytes.load_u16_le(body, 10u64)
+        let fe_qfe: u16 = std.bytes.load_u16_le(body, 12u64)
+        let be_major: u16 = std.bytes.load_u16_le(body, 14u64)
+        let be_minor: u16 = std.bytes.load_u16_le(body, 16u64)
+        let be_build: u16 = std.bytes.load_u16_le(body, 18u64)
+        let be_qfe: u16 = std.bytes.load_u16_le(body, 20u64)
+        let ver_res: ([u8], u64) = read_cstr_at(body, 22u64)?
+        return .Compile3 {
+            language,
+            flags,
+            cpu_type,
+            fe_major,
+            fe_minor,
+            fe_build,
+            fe_qfe,
+            be_major,
+            be_minor,
+            be_build,
+            be_qfe,
+            version_string: ver_res.0,
+        }
+    } else if kind == S_LOCAL {
+        sym_check_avail(blen, 0u64, 6u64)?
+        let type_index: u32 = std.bytes.load_u32_le(body, 0u64)
+        let flags: u16 = std.bytes.load_u16_le(body, 4u64)
+        let name_res: ([u8], u64) = read_cstr_at(body, 6u64)?
+        return .Local { type_index, flags, name: name_res.0 }
+    } else if kind == S_GTHREAD32 || kind == S_LTHREAD32 {
+        sym_check_avail(blen, 0u64, 10u64)?
+        let type_index: u32 = std.bytes.load_u32_le(body, 0u64)
+        let offset: u32 = std.bytes.load_u32_le(body, 4u64)
+        let section: u16 = std.bytes.load_u16_le(body, 8u64)
+        let name_res: ([u8], u64) = read_cstr_at(body, 10u64)?
+        return .ThreadStorage {
+            global: kind == S_GTHREAD32,
+            type_index,
+            offset,
+            section,
+            name: name_res.0,
+        }
+    } else if kind == S_PROCREF || kind == S_LPROCREF {
+        sym_check_avail(blen, 0u64, 10u64)?
+        let sum_name: u32 = std.bytes.load_u32_le(body, 0u64)
+        let sym_offset: u32 = std.bytes.load_u32_le(body, 4u64)
+        let module: u16 = std.bytes.load_u16_le(body, 8u64)
+        let name_res: ([u8], u64) = read_cstr_at(body, 10u64)?
+        return .ProcRef {
+            global: kind == S_PROCREF,
+            sum_name,
+            sym_offset,
+            module,
+            name: name_res.0,
+        }
+    } else if kind == S_DATAREF {
+        sym_check_avail(blen, 0u64, 10u64)?
+        let sum_name: u32 = std.bytes.load_u32_le(body, 0u64)
+        let sym_offset: u32 = std.bytes.load_u32_le(body, 4u64)
+        let module: u16 = std.bytes.load_u16_le(body, 8u64)
+        let name_res: ([u8], u64) = read_cstr_at(body, 10u64)?
+        return .DataRef { sum_name, sym_offset, module, name: name_res.0 }
+    } else if kind == S_END {
+        return .ScopeEnd
+    } else if kind == S_PROC_ID_END {
+        return .ProcIdEnd
+    } else if kind == S_INLINESITE_END {
+        return .InlineSiteEnd
+    }
+
+    .Unknown { kind, body }
+}

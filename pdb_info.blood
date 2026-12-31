@@ -1,0 +1,272 @@
+/// Stream 1 (PDB Info Stream) parser: version (`VC70 = 20000404`), timestamp signature,
+/// age, 16-byte GUID (raw mixed-endian and RFC-4122 big-endian), and zero-allocation
+/// Named Streams Hash Table (`"/names"`, `"/LinkInfo"`, `"/src/headerblock"`, etc.).
+namespace pdb_debug
+
+/// PDB Info stream version: VC2.
+pub const PDB_VERSION_VC2: u32 = 19941610u32
+
+/// PDB Info stream version: VC4.
+pub const PDB_VERSION_VC4: u32 = 19950623u32
+
+/// PDB Info stream version: VC41.
+pub const PDB_VERSION_VC41: u32 = 19950814u32
+
+/// PDB Info stream version: VC50.
+pub const PDB_VERSION_VC50: u32 = 19960307u32
+
+/// PDB Info stream version: VC98.
+pub const PDB_VERSION_VC98: u32 = 19970604u32
+
+/// PDB Info stream version: VC70 (deprecated).
+pub const PDB_VERSION_VC70_DEP: u32 = 19990604u32
+
+/// PDB Info stream version: VC70 (`20000404`, standard modern PDB).
+pub const PDB_VERSION_VC70: u32 = 20000404u32
+
+/// PDB Info stream version: VC80.
+pub const PDB_VERSION_VC80: u32 = 20030901u32
+
+/// PDB Info stream version: VC110.
+pub const PDB_VERSION_VC110: u32 = 20091201u32
+
+/// PDB Info stream version: VC140.
+pub const PDB_VERSION_VC140: u32 = 20140508u32
+
+/// Fixed byte length of the PDB Info Stream header (`version`, `signature`, `age`, `guid[16]`).
+pub const PDB_INFO_HEADER_LEN: u64 = 28u64
+
+/// Decoded Stream 1 (PDB Info) header and borrowed Named Streams table.
+///
+/// Stack-allocated with zero heap allocations.
+pub struct PdbInfo {
+    /// PDB Info stream format version (typically `PDB_VERSION_VC70 = 20000404`).
+    pub version: u32
+    /// 32-bit Unix timestamp signature.
+    pub signature: u32
+    /// Number of times this PDB has been written/updated.
+    pub age: u32
+    /// Raw 16-byte on-disk GUID (Microsoft mixed-endian: `Data1` LE, `Data2` LE, `Data3` LE, `Data4[8]`).
+    pub guid: [u8; 16]
+    /// Borrowed slice of NUL-terminated named stream strings.
+    pub names_buf: [u8]
+    /// Borrowed slice of `named_stream_count * 8` bytes of `(name_offset: u32, stream_index: u32)` pairs.
+    pub pairs_buf: [u8]
+    /// Number of named streams present in the hash table.
+    pub named_stream_count: u32
+    /// Hash table bucket capacity declared in Stream 1.
+    pub hash_capacity: u32
+}
+
+/// One named stream entry yielded by `NamedStreamIter`.
+@derive(Copy)
+pub struct NamedStream {
+    /// Borrowed NUL-stripped stream name bytes (e.g., `"/names"`, `"/LinkInfo"`).
+    pub name: [u8]
+    /// Target MSF stream index.
+    pub stream_index: u32
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over named streams in Stream 1.
+@derive(Copy)
+pub struct NamedStreamIter {
+    priv names_buf: [u8]
+    priv pairs_buf: [u8]
+    priv pos: u64
+}
+
+/// Scan a NUL-terminated C string starting at `offset` inside `buf`.
+@inline(always)
+pub fn read_cstr_at(buf: [u8], offset: u64) -> ([u8], u64) fails { PdbError } {
+    let n: u64 = buf.len()
+    if offset >= n {
+        fail .UnterminatedString { offset }
+    }
+    let i: u64 = offset
+    while i < n {
+        if buf[i] == 0u8 {
+            return (buf[offset..i], i + 1u64)
+        }
+        i += 1u64
+    }
+    fail .UnterminatedString { offset }
+}
+
+/// Parse Stream 1 (PDB Info Stream) from a borrowed `[u8]` slice.
+///
+/// Validates the 28-byte header (`version`, `signature`, `age`, `guid[16]`), the
+/// `names_size`-byte string buffer, and the Named Streams Hash Table (`count`,
+/// `capacity`, present bitvector, deleted bitvector, and `count` `(offset, stream_id)` pairs).
+/// Performs zero heap allocations.
+pub fn PdbInfo.parse(data: [u8]) -> PdbInfo fails { PdbError } {
+    let n: u64 = data.len()
+    if n < PDB_INFO_HEADER_LEN {
+        fail .InvalidPdbInfoHeader
+    }
+    let version: u32 = std.bytes.load_u32_le(data, 0u64)
+    let signature: u32 = std.bytes.load_u32_le(data, 4u64)
+    let age: u32 = std.bytes.load_u32_le(data, 8u64)
+    let guid: [u8; 16] = [0u8; 16]
+    let gi: u64 = 0u64
+    while gi < 16u64 {
+        guid[gi] = data[12u64 + gi]
+        gi += 1u64
+    }
+
+    // Minimal 28-byte Stream 1 without a named-streams table is permitted if truncated right at 28,
+    // otherwise require the full named streams header & hash table.
+    if n == PDB_INFO_HEADER_LEN {
+        return PdbInfo {
+            version,
+            signature,
+            age,
+            guid,
+            names_buf: data[0u64..0u64],
+            pairs_buf: data[0u64..0u64],
+            named_stream_count: 0u32,
+            hash_capacity: 0u32,
+        }
+    }
+
+    if n - PDB_INFO_HEADER_LEN < 4u64 {
+        fail .InvalidNamedStreamTable
+    }
+    let names_size: u64 = std.bytes.load_u32_le(data, 28u64).to_u64()
+    let pos: u64 = 32u64
+    if names_size > n - pos {
+        fail .InvalidNamedStreamTable
+    }
+    let names_buf: [u8] = data[pos..pos + names_size]
+    pos += names_size
+
+    // Hash table header: count (u32), capacity (u32), present_words (u32) + words,
+    // deleted_words (u32) + words, followed by `count` pairs of (name_off: u32, stream_id: u32).
+    if n - pos < 12u64 {
+        fail .InvalidNamedStreamTable
+    }
+    let count: u32 = std.bytes.load_u32_le(data, pos)
+    let capacity: u32 = std.bytes.load_u32_le(data, pos + 4u64)
+    let ok_words: u64 = std.bytes.load_u32_le(data, pos + 8u64).to_u64()
+    pos += 12u64
+
+    let ok_bytes: u64 = ok_words * 4u64
+    if ok_words > 0x1000_0000u64 || ok_bytes > n - pos {
+        fail .InvalidNamedStreamTable
+    }
+    pos += ok_bytes
+
+    if n - pos < 4u64 {
+        fail .InvalidNamedStreamTable
+    }
+    let del_words: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+    pos += 4u64
+
+    let del_bytes: u64 = del_words * 4u64
+    if del_words > 0x1000_0000u64 || del_bytes > n - pos {
+        fail .InvalidNamedStreamTable
+    }
+    pos += del_bytes
+
+    let pairs_bytes: u64 = count.to_u64() * 8u64
+    if pairs_bytes > n - pos {
+        fail .InvalidNamedStreamTable
+    }
+    let pairs_buf: [u8] = data[pos..pos + pairs_bytes]
+
+    PdbInfo {
+        version,
+        signature,
+        age,
+        guid,
+        names_buf,
+        pairs_buf,
+        named_stream_count: count,
+        hash_capacity: capacity,
+    }
+}
+
+/// Convert the raw Microsoft mixed-endian `guid` bytes into canonical RFC-4122 big-endian
+/// UUID bytes (matching `uuid::Uuid::as_bytes()` in `willglynn/pdb`).
+@inline(always)
+pub fn PdbInfo.guid_rfc4122(info: PdbInfo) -> [u8; 16] {
+    [
+        info.guid[3u64], info.guid[2u64], info.guid[1u64], info.guid[0u64],
+        info.guid[5u64], info.guid[4u64],
+        info.guid[7u64], info.guid[6u64],
+        info.guid[8u64], info.guid[9u64], info.guid[10u64], info.guid[11u64],
+        info.guid[12u64], info.guid[13u64], info.guid[14u64], info.guid[15u64],
+    ]
+}
+
+/// Extract the `(data1, data2, data3, data4)` fields of the GUID.
+@inline(always)
+pub fn PdbInfo.guid_fields(info: PdbInfo) -> (u32, u16, u16, [u8; 8]) {
+    let d1: u32 = std.bytes.load_u32_le(info.guid[0u64..16u64], 0u64)
+    let d2: u16 = std.bytes.load_u16_le(info.guid[0u64..16u64], 4u64)
+    let d3: u16 = std.bytes.load_u16_le(info.guid[0u64..16u64], 6u64)
+    let d4: [u8; 8] = [
+        info.guid[8u64], info.guid[9u64], info.guid[10u64], info.guid[11u64],
+        info.guid[12u64], info.guid[13u64], info.guid[14u64], info.guid[15u64],
+    ]
+    (d1, d2, d3, d4)
+}
+
+/// Create a zero-allocation iterator over the Named Streams listed in Stream 1.
+@inline(always)
+pub fn PdbInfo.named_streams(info: PdbInfo) -> NamedStreamIter {
+    NamedStreamIter {
+        names_buf: info.names_buf,
+        pairs_buf: info.pairs_buf,
+        pos: 0u64,
+    }
+}
+
+/// Advance `NamedStreamIter` to the next `(name, stream_index)` entry.
+pub fn NamedStreamIter.next(mut it: NamedStreamIter) -> Option<NamedStream> fails { PdbError } {
+    if it.pos >= it.pairs_buf.len() {
+        return .None
+    }
+    if it.pairs_buf.len() - it.pos < 8u64 {
+        fail .InvalidNamedStreamTable
+    }
+    let name_off: u64 = std.bytes.load_u32_le(it.pairs_buf, it.pos).to_u64()
+    let stream_index: u32 = std.bytes.load_u32_le(it.pairs_buf, it.pos + 4u64)
+    it.pos += 8u64
+    let res: ([u8], u64) = read_cstr_at(it.names_buf, name_off)?
+    .Some(NamedStream {
+        name: res.0,
+        stream_index,
+    })
+}
+
+@inline(always)
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Find the MSF stream index for a named stream (e.g., `"/names"`, `"/LinkInfo"`,
+/// `"/src/headerblock"`), returning `.None` if absent. Zero heap allocations.
+pub fn PdbInfo.find_named_stream(info: PdbInfo, target: [u8]) -> Option<u32> fails { PdbError } {
+    let it: NamedStreamIter = info.named_streams()
+    loop {
+        match it.next()? {
+            .Some(entry) => {
+                if bytes_eq(entry.name, target) {
+                    return .Some(entry.stream_index)
+                }
+            },
+            .None => return .None,
+        }
+    }
+}

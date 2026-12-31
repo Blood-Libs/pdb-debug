@@ -1,0 +1,1118 @@
+/// Stream 2 (TPI) & Stream 4 (IPI) — CodeView Type & ID Record Parser.
+///
+/// Decodes the 56-byte TPI/IPI header, CodeView Numeric Leaves (`< 0x8000`, `LF_CHAR`,
+/// `LF_SHORT`, `LF_USHORT`, `LF_LONG`, `LF_ULONG`, `LF_QUADWORD`, `LF_UQUADWORD`),
+/// alignment padding (`0xF0..0xFF`), and all major CodeView type & ID records with
+/// **zero heap allocations** via `@derive(Copy)` `TypeIter`, `FieldIter`, `ArgListIter`,
+/// `MethodListIter`, and `ArrayDimIter`.
+namespace pdb_debug
+
+/// Fixed byte length of the TPI / IPI stream header (`56` bytes).
+pub const TPI_HEADER_LEN: u64 = 56u64
+
+/// Standard TPI / IPI v80 version constant (`20040203`).
+pub const TPI_VERSION_V80: u32 = 20040203u32
+
+/// Minimum non-primitive CodeView `TypeIndex` (`0x1000` / `4096`).
+pub const TPI_MIN_TYPE_INDEX: u32 = 0x1000u32
+
+// ---------------------------------------------------------------------------
+// CodeView Type / Leaf Kind Constants
+// ---------------------------------------------------------------------------
+
+pub const LF_MODIFIER: u16 = 0x1001u16
+pub const LF_POINTER: u16 = 0x1002u16
+pub const LF_PROCEDURE: u16 = 0x1008u16
+pub const LF_MFUNCTION: u16 = 0x1009u16
+
+pub const LF_ARGLIST: u16 = 0x1201u16
+pub const LF_FIELDLIST: u16 = 0x1203u16
+pub const LF_BITFIELD: u16 = 0x1205u16
+pub const LF_METHODLIST: u16 = 0x1206u16
+
+pub const LF_BCLASS: u16 = 0x1400u16
+pub const LF_VBCLASS: u16 = 0x1401u16
+pub const LF_IVBCLASS: u16 = 0x1402u16
+pub const LF_INDEX: u16 = 0x1404u16
+pub const LF_VFUNCTAB: u16 = 0x1409u16
+
+pub const LF_ST_MAX: u16 = 0x1500u16
+pub const LF_ENUMERATE: u16 = 0x1502u16
+pub const LF_ARRAY: u16 = 0x1503u16
+pub const LF_CLASS: u16 = 0x1504u16
+pub const LF_STRUCTURE: u16 = 0x1505u16
+pub const LF_UNION: u16 = 0x1506u16
+pub const LF_ENUM: u16 = 0x1507u16
+pub const LF_MEMBER: u16 = 0x150Du16
+pub const LF_STMEMBER: u16 = 0x150Eu16
+pub const LF_METHOD: u16 = 0x150Fu16
+pub const LF_NESTTYPE: u16 = 0x1510u16
+pub const LF_ONEMETHOD: u16 = 0x1511u16
+pub const LF_NESTTYPEEX: u16 = 0x1512u16
+pub const LF_STRIDED_ARRAY: u16 = 0x1516u16
+pub const LF_INTERFACE: u16 = 0x1519u16
+pub const LF_BINTERFACE: u16 = 0x151Au16
+
+// IPI ID record leaves
+pub const LF_FUNC_ID: u16 = 0x1601u16
+pub const LF_MFUNC_ID: u16 = 0x1602u16
+pub const LF_BUILDINFO: u16 = 0x1603u16
+pub const LF_SUBSTR_LIST: u16 = 0x1604u16
+pub const LF_STRING_ID: u16 = 0x1605u16
+pub const LF_UDT_SRC_LINE: u16 = 0x1606u16
+pub const LF_UDT_MOD_SRC_LINE: u16 = 0x1607u16
+pub const LF_STRUCTURE19: u16 = 0x1609u16
+
+// CodeView Numeric Leaf prefixes (>= 0x8000)
+pub const LF_NUMERIC: u16 = 0x8000u16
+pub const LF_CHAR: u16 = 0x8000u16
+pub const LF_SHORT: u16 = 0x8001u16
+pub const LF_USHORT: u16 = 0x8002u16
+pub const LF_LONG: u16 = 0x8003u16
+pub const LF_ULONG: u16 = 0x8004u16
+pub const LF_QUADWORD: u16 = 0x8009u16
+pub const LF_UQUADWORD: u16 = 0x800Au16
+
+// CodeView alignment padding bytes (0xF0..0xFF)
+pub const LF_PAD0: u8 = 0xF0u8
+pub const LF_PAD1: u8 = 0xF1u8
+pub const LF_PAD2: u8 = 0xF2u8
+pub const LF_PAD3: u8 = 0xF3u8
+pub const LF_PAD4: u8 = 0xF4u8
+
+// Common CodeView Primitive Type Indices (< 0x1000)
+pub const T_NOTYPE: u32 = 0x0000u32
+pub const T_VOID: u32 = 0x0003u32
+pub const T_BOOL08: u32 = 0x0030u32
+pub const T_RCHAR: u32 = 0x0070u32
+pub const T_UCHAR: u32 = 0x0020u32
+pub const T_INT2: u32 = 0x0072u32
+pub const T_UINT2: u32 = 0x0073u32
+pub const T_INT4: u32 = 0x0074u32
+pub const T_UINT4: u32 = 0x0075u32
+pub const T_INT8: u32 = 0x0076u32
+pub const T_UINT8: u32 = 0x0077u32
+pub const T_REAL32: u32 = 0x0040u32
+pub const T_REAL64: u32 = 0x0041u32
+pub const T_64PVOID: u32 = 0x0603u32
+pub const T_64PRCHAR: u32 = 0x0670u32
+
+// ---------------------------------------------------------------------------
+// CodeView Numeric Leaf Decoding (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Decoded CodeView variable-length Numeric Leaf (`< 0x8000` direct or `LF_*` tagged).
+@derive(Copy, Eq, Show)
+pub enum NumericValue {
+    /// Direct `< 0x8000` value or `LF_USHORT` (`0x8002`).
+    U16 { pub value: u16 }
+    /// `LF_CHAR` (`0x8000`, 1-byte value; `.raw_u8()` gives unsigned byte).
+    I8 { pub value: i8 }
+    /// `LF_SHORT` (`0x8001`).
+    I16 { pub value: i16 }
+    /// `LF_LONG` (`0x8003`).
+    I32 { pub value: i32 }
+    /// `LF_ULONG` (`0x8004`).
+    U32 { pub value: u32 }
+    /// `LF_QUADWORD` (`0x8009`).
+    I64 { pub value: i64 }
+    /// `LF_UQUADWORD` (`0x800A`).
+    U64 { pub value: u64 }
+}
+
+/// Convert a `NumericValue` into an unsigned 64-bit representation (two's complement for signed variants).
+@inline(always)
+pub fn NumericValue.to_u64_bits(v: NumericValue) -> u64 {
+    match v {
+        .U16 { value } => value.to_u64(),
+        .I8 { value } => value.to_i64().to_u64(),
+        .I16 { value } => value.to_i64().to_u64(),
+        .I32 { value } => value.to_i64().to_u64(),
+        .U32 { value } => value.to_u64(),
+        .I64 { value } => value.to_u64(),
+        .U64 { value } => value,
+    }
+}
+
+/// Parse a CodeView Numeric Leaf at `offset` inside `buf`, returning `(value, next_offset)`.
+pub fn parse_numeric_leaf(buf: [u8], offset: u64) -> (NumericValue, u64) fails { PdbError } {
+    let n: u64 = buf.len()
+    if offset > n || n - offset < 2u64 {
+        fail .TruncatedFile {
+            offset,
+            needed: 2u64,
+            available: if offset < n { n - offset } else { 0u64 },
+        }
+    }
+    let leaf: u16 = std.bytes.load_u16_le(buf, offset)
+    let p: u64 = offset + 2u64
+    if leaf < LF_NUMERIC {
+        return (.U16 { value: leaf }, p)
+    }
+    if leaf == LF_CHAR {
+        if n - p < 1u64 {
+            fail .TruncatedFile { offset: p, needed: 1u64, available: n - p }
+        }
+        return (.I8 { value: buf[p].to_i8() }, p + 1u64)
+    } else if leaf == LF_SHORT {
+        if n - p < 2u64 {
+            fail .TruncatedFile { offset: p, needed: 2u64, available: n - p }
+        }
+        return (.I16 { value: std.bytes.load_i16_le(buf, p) }, p + 2u64)
+    } else if leaf == LF_USHORT {
+        if n - p < 2u64 {
+            fail .TruncatedFile { offset: p, needed: 2u64, available: n - p }
+        }
+        return (.U16 { value: std.bytes.load_u16_le(buf, p) }, p + 2u64)
+    } else if leaf == LF_LONG {
+        if n - p < 4u64 {
+            fail .TruncatedFile { offset: p, needed: 4u64, available: n - p }
+        }
+        return (.I32 { value: std.bytes.load_i32_le(buf, p) }, p + 4u64)
+    } else if leaf == LF_ULONG {
+        if n - p < 4u64 {
+            fail .TruncatedFile { offset: p, needed: 4u64, available: n - p }
+        }
+        return (.U32 { value: std.bytes.load_u32_le(buf, p) }, p + 4u64)
+    } else if leaf == LF_QUADWORD {
+        if n - p < 8u64 {
+            fail .TruncatedFile { offset: p, needed: 8u64, available: n - p }
+        }
+        return (.I64 { value: std.bytes.load_i64_le(buf, p) }, p + 8u64)
+    } else if leaf == LF_UQUADWORD {
+        if n - p < 8u64 {
+            fail .TruncatedFile { offset: p, needed: 8u64, available: n - p }
+        }
+        return (.U64 { value: std.bytes.load_u64_le(buf, p) }, p + 8u64)
+    }
+    fail .InvalidNumericLeaf { prefix: leaf }
+}
+
+/// Parse an unsigned CodeView Numeric Leaf (sizes, offsets, array dimensions) at `offset`.
+pub fn parse_numeric_u64(buf: [u8], offset: u64) -> (u64, u64) fails { PdbError } {
+    let n: u64 = buf.len()
+    if offset > n || n - offset < 2u64 {
+        fail .TruncatedFile {
+            offset,
+            needed: 2u64,
+            available: if offset < n { n - offset } else { 0u64 },
+        }
+    }
+    let leaf: u16 = std.bytes.load_u16_le(buf, offset)
+    let p: u64 = offset + 2u64
+    if leaf < LF_NUMERIC {
+        return (leaf.to_u64(), p)
+    }
+    if leaf == LF_CHAR {
+        if n - p < 1u64 {
+            fail .TruncatedFile { offset: p, needed: 1u64, available: n - p }
+        }
+        return (buf[p].to_u64(), p + 1u64)
+    } else if leaf == LF_USHORT {
+        if n - p < 2u64 {
+            fail .TruncatedFile { offset: p, needed: 2u64, available: n - p }
+        }
+        return (std.bytes.load_u16_le(buf, p).to_u64(), p + 2u64)
+    } else if leaf == LF_ULONG {
+        if n - p < 4u64 {
+            fail .TruncatedFile { offset: p, needed: 4u64, available: n - p }
+        }
+        return (std.bytes.load_u32_le(buf, p).to_u64(), p + 4u64)
+    } else if leaf == LF_UQUADWORD {
+        if n - p < 8u64 {
+            fail .TruncatedFile { offset: p, needed: 8u64, available: n - p }
+        }
+        return (std.bytes.load_u64_le(buf, p), p + 8u64)
+    }
+    fail .InvalidNumericLeaf { prefix: leaf }
+}
+
+/// Skip CodeView alignment padding bytes (`0xF0..0xFF`) starting at `offset`.
+///
+/// For a padding byte `b > 0xF0`, consumes `(b & 0x0F)` bytes total (e.g. `0xF3 0xF2 0xF1` = 3 bytes).
+@inline(always)
+pub fn skip_cv_padding(buf: [u8], offset: u64) -> u64 fails { PdbError } {
+    let p: u64 = offset
+    let n: u64 = buf.len()
+    while p < n && buf[p] >= LF_PAD0 {
+        let b: u8 = buf[p]
+        if b == LF_PAD0 {
+            p += 1u64
+        } else {
+            let skip: u64 = (b & 0x0Fu8).to_u64()
+            if skip > n - p {
+                fail .InvalidPadding { byte: b }
+            }
+            p += skip
+        }
+    }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// TPI / IPI Stream Header
+// ---------------------------------------------------------------------------
+
+/// Decoded 56-byte TPI (Stream 2) or IPI (Stream 4) header.
+@derive(Copy, Eq, Show)
+pub struct TpiHeader {
+    /// TPI stream version (typically `TPI_VERSION_V80 = 20040203`).
+    pub version: u32
+    /// Header size in bytes (typically `56`).
+    pub header_size: u32
+    /// Lowest type/ID index in this stream (typically `0x1000`).
+    pub type_index_begin: u32
+    /// One past the highest type/ID index in this stream.
+    pub type_index_end: u32
+    /// Byte length of the serialized CodeView record data following the header.
+    pub type_record_bytes: u32
+    /// MSF stream index of the TPI hash stream (`0xFFFF` if absent).
+    pub hash_stream_index: u16
+    /// MSF stream index of the auxiliary hash pad stream (`0xFFFF` if absent).
+    pub hash_aux_stream_index: u16
+    /// Size of each hash value in bytes (normally `4`).
+    pub hash_key_size: u32
+    /// Number of hash buckets in the hash stream.
+    pub num_hash_buckets: u32
+    /// Offset of hash values inside `hash_stream_index`.
+    pub hash_value_buffer_offset: i32
+    /// Length of hash values buffer.
+    pub hash_value_buffer_length: u32
+    /// Offset of `(TypeIndex, offset)` lookup table inside `hash_stream_index`.
+    pub index_offset_buffer_offset: i32
+    /// Length of `(TypeIndex, offset)` table.
+    pub index_offset_buffer_length: u32
+    /// Offset of hash-adjustment table inside `hash_stream_index`.
+    pub hash_adj_buffer_offset: i32
+    /// Length of hash-adjustment table.
+    pub hash_adj_buffer_length: u32
+}
+
+/// Number of type/ID records declared by this TPI/IPI header.
+@inline(always)
+pub fn TpiHeader.record_count(h: TpiHeader) -> u32 {
+    h.type_index_end - h.type_index_begin
+}
+
+/// Parse a 56-byte `TpiHeader` from the start of Stream 2 or Stream 4.
+pub fn parse_tpi_header(data: [u8]) -> TpiHeader fails { PdbError } {
+    if data.len() == 0u64 {
+        return TpiHeader {
+            version: 0u32,
+            header_size: 0u32,
+            type_index_begin: 0u32,
+            type_index_end: 0u32,
+            type_record_bytes: 0u32,
+            hash_stream_index: NIL_STREAM_INDEX,
+            hash_aux_stream_index: NIL_STREAM_INDEX,
+            hash_key_size: 0u32,
+            num_hash_buckets: 0u32,
+            hash_value_buffer_offset: 0i32,
+            hash_value_buffer_length: 0u32,
+            index_offset_buffer_offset: 0i32,
+            index_offset_buffer_length: 0u32,
+            hash_adj_buffer_offset: 0i32,
+            hash_adj_buffer_length: 0u32,
+        }
+    }
+    if data.len() < TPI_HEADER_LEN {
+        fail .InvalidTpiHeader
+    }
+    let version: u32 = std.bytes.load_u32_le(data, 0u64)
+    let header_size: u32 = std.bytes.load_u32_le(data, 4u64)
+    let type_index_begin: u32 = std.bytes.load_u32_le(data, 8u64)
+    let type_index_end: u32 = std.bytes.load_u32_le(data, 12u64)
+    let type_record_bytes: u32 = std.bytes.load_u32_le(data, 16u64)
+    if header_size.to_u64() < TPI_HEADER_LEN || header_size > 1024u32 {
+        fail .InvalidTpiHeader
+    }
+    if header_size.to_u64() > data.len() {
+        fail .InvalidTpiHeader
+    }
+    if type_index_begin < TPI_MIN_TYPE_INDEX || type_index_end < type_index_begin {
+        fail .InvalidTpiHeader
+    }
+    if type_record_bytes.to_u64() > data.len() - header_size.to_u64() {
+        fail .InvalidTpiHeader
+    }
+    TpiHeader {
+        version,
+        header_size,
+        type_index_begin,
+        type_index_end,
+        type_record_bytes,
+        hash_stream_index: std.bytes.load_u16_le(data, 20u64),
+        hash_aux_stream_index: std.bytes.load_u16_le(data, 22u64),
+        hash_key_size: std.bytes.load_u32_le(data, 24u64),
+        num_hash_buckets: std.bytes.load_u32_le(data, 28u64),
+        hash_value_buffer_offset: std.bytes.load_i32_le(data, 32u64),
+        hash_value_buffer_length: std.bytes.load_u32_le(data, 36u64),
+        index_offset_buffer_offset: std.bytes.load_i32_le(data, 40u64),
+        index_offset_buffer_length: std.bytes.load_u32_le(data, 44u64),
+        hash_adj_buffer_offset: std.bytes.load_i32_le(data, 48u64),
+        hash_adj_buffer_length: std.bytes.load_u32_le(data, 52u64),
+    }
+}
+
+/// Parsed TPI / IPI stream holding the header and borrowed slice of CodeView records.
+pub struct TpiStream {
+    /// Decoded 56-byte header.
+    pub header: TpiHeader
+    /// Borrowed slice of serialized `[len: u16, kind: u16, body...]` CodeView records.
+    pub records: [u8]
+}
+
+/// Parse Stream 2 (TPI) or Stream 4 (IPI) from a borrowed `[u8]` slice (0 heap allocs).
+pub fn TpiStream.parse(data: [u8]) -> TpiStream fails { PdbError } {
+    let header: TpiHeader = parse_tpi_header(data)?
+    let start: u64 = header.header_size.to_u64()
+    let end: u64 = start + header.type_record_bytes.to_u64()
+    TpiStream {
+        header,
+        records: data[start..end],
+    }
+}
+
+/// Number of records declared in the TPI/IPI header (`type_index_end - type_index_begin`).
+@inline(always)
+pub fn TpiStream.len(tpi: TpiStream) -> u32 {
+    tpi.header.record_count()
+}
+
+/// Create a zero-allocation `@derive(Copy)` `TypeIter` over all records in this TPI/IPI stream.
+@inline(always)
+pub fn TpiStream.iter(tpi: TpiStream) -> TypeIter {
+    TypeIter {
+        records: tpi.records,
+        pos: 0u64,
+        next_index: tpi.header.type_index_begin,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc TypeIter & TypeRecord
+// ---------------------------------------------------------------------------
+
+/// One raw CodeView record yielded by `TypeIter`.
+@derive(Copy)
+pub struct TypeRecord {
+    /// Assigned `TypeIndex` (or `IdIndex` for Stream 4), starting at `type_index_begin` (`0x1000`).
+    pub index: u32
+    /// 16-bit CodeView leaf discriminator (`LF_*`).
+    pub kind: u16
+    /// Full record bytes `[kind: 2B, body...]` (excluding the preceding 2-byte `rec_len`).
+    pub raw: [u8]
+}
+
+/// Record body bytes after the 2-byte `kind` leaf tag.
+@inline(always)
+pub fn TypeRecord.body(r: TypeRecord) -> [u8] {
+    r.raw[2u64..r.raw.len()]
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over CodeView TPI / IPI records.
+@derive(Copy)
+pub struct TypeIter {
+    priv records: [u8]
+    priv pos: u64
+    priv next_index: u32
+}
+
+/// Create a `TypeIter` directly over a raw record buffer starting at `first_index`.
+@inline(always)
+pub fn TypeIter.new(records: [u8], first_index: u32) -> TypeIter {
+    TypeIter { records, pos: 0u64, next_index: first_index }
+}
+
+/// Advance `TypeIter` to the next `TypeRecord` (zero heap allocations).
+pub fn TypeIter.next(mut it: TypeIter) -> Option<TypeRecord> fails { PdbError } {
+    let n: u64 = it.records.len()
+    if it.pos >= n {
+        return .None
+    }
+    if n - it.pos < 2u64 {
+        fail .InvalidTypeRecord { offset: it.pos, len: 0u16 }
+    }
+    let rec_len: u16 = std.bytes.load_u16_le(it.records, it.pos)
+    if rec_len < 2u16 {
+        fail .InvalidTypeRecord { offset: it.pos, len: rec_len }
+    }
+    let body_start: u64 = it.pos + 2u64
+    let rlen64: u64 = rec_len.to_u64()
+    if rlen64 > n - body_start {
+        fail .InvalidTypeRecord { offset: it.pos, len: rec_len }
+    }
+    let raw: [u8] = it.records[body_start..body_start + rlen64]
+    let kind: u16 = std.bytes.load_u16_le(raw, 0u64)
+    let index: u32 = it.next_index
+    it.pos = body_start + rlen64
+    it.next_index += 1u32
+    .Some(TypeRecord { index, kind, raw })
+}
+
+// ---------------------------------------------------------------------------
+// Decoded Type & Field Data Structures (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Distinguishes `LF_CLASS`, `LF_STRUCTURE`, and `LF_INTERFACE`.
+@derive(Copy, Eq, Show)
+pub enum ClassKind {
+    Class
+    Struct
+    Interface
+}
+
+/// Decoded CodeView `TypeData` (zero heap allocations — lists and strings borrow directly).
+@derive(Copy)
+pub enum TypeData {
+    /// `LF_MODIFIER` (`0x1001`): `flags` bits `0x01=const`, `0x02=volatile`, `0x04=unaligned`.
+    Modifier { pub underlying_type: u32, pub flags: u16 }
+    /// `LF_POINTER` (`0x1002`): raw 32-bit `attributes` bitfield + optional `containing_class`.
+    Pointer {
+        pub underlying_type: u32,
+        pub attributes: u32,
+        pub containing_class: Option<u32>,
+    }
+    /// `LF_PROCEDURE` (`0x1008`).
+    Procedure {
+        pub return_type: Option<u32>,
+        pub calling_convention: u8,
+        pub func_attributes: u8,
+        pub parameter_count: u16,
+        pub argument_list: u32,
+    }
+    /// `LF_MFUNCTION` (`0x1009`).
+    MemberFunction {
+        pub return_type: u32,
+        pub class_type: u32,
+        pub this_pointer_type: Option<u32>,
+        pub calling_convention: u8,
+        pub func_attributes: u8,
+        pub parameter_count: u16,
+        pub argument_list: u32,
+        pub this_adjustment: u32,
+    }
+    /// `LF_ARGLIST` (`0x1201`): borrowed `count * 4` bytes of `u32` `TypeIndex` arguments.
+    ArgList { pub count: u32, pub args_bytes: [u8] }
+    /// `LF_FIELDLIST` (`0x1203`): iterate entries with `FieldIter.new(bytes)`.
+    FieldList { pub bytes: [u8] }
+    /// `LF_METHODLIST` (`0x1206`): iterate entries with `MethodListIter.new(bytes)`.
+    MethodList { pub bytes: [u8] }
+    /// `LF_ARRAY` (`0x1503`) / `LF_STRIDED_ARRAY` (`0x1516`).
+    Array {
+        pub element_type: u32,
+        pub indexing_type: u32,
+        pub stride: Option<u32>,
+        pub byte_size: u64,
+        pub dims_bytes: [u8],
+    }
+    /// `LF_CLASS` (`0x1504`), `LF_STRUCTURE` (`0x1505`), `LF_INTERFACE` (`0x1519`), `LF_STRUCTURE19`.
+    Class {
+        pub kind: ClassKind,
+        pub count: u16,
+        pub properties: u16,
+        pub fields: Option<u32>,
+        pub derived_from: Option<u32>,
+        pub vtable_shape: Option<u32>,
+        pub size: u64,
+        pub name: [u8],
+        pub unique_name: Option<[u8]>,
+    }
+    /// `LF_UNION` (`0x1506`).
+    Union {
+        pub count: u16,
+        pub properties: u16,
+        pub fields: u32,
+        pub size: u64,
+        pub name: [u8],
+        pub unique_name: Option<[u8]>,
+    }
+    /// `LF_ENUM` (`0x1507`).
+    Enumeration {
+        pub count: u16,
+        pub properties: u16,
+        pub underlying_type: u32,
+        pub fields: u32,
+        pub name: [u8],
+        pub unique_name: Option<[u8]>,
+    }
+    /// `LF_BITFIELD` (`0x1205`).
+    Bitfield { pub underlying_type: u32, pub length: u8, pub position: u8 }
+    /// `LF_FUNC_ID` (`0x1601`, IPI).
+    FuncId { pub scope: Option<u32>, pub function_type: u32, pub name: [u8] }
+    /// `LF_MFUNC_ID` (`0x1602`, IPI).
+    MemberFuncId { pub parent: u32, pub function_type: u32, pub name: [u8] }
+    /// `LF_STRING_ID` (`0x1605`, IPI).
+    StringId { pub substrings: Option<u32>, pub name: [u8] }
+    /// Any other / unrecognized CodeView leaf kind.
+    Unknown { pub kind: u16, pub body: [u8] }
+}
+
+// ---------------------------------------------------------------------------
+// Pointer / TypeProperties / FieldAttributes Bitfield Helpers
+// ---------------------------------------------------------------------------
+
+/// `LF_POINTER` `attributes`: lower 5 bits (`ptrtype`: `0x0A=Near32`, `0x0C=Ptr64`).
+@inline(always)
+pub fn ptr_attr_kind(attr: u32) -> u8 {
+    (attr & 0x1Fu32).to_u8()
+}
+
+/// `LF_POINTER` `attributes`: bits 5..7 (`ptrmode`: `0=Ptr`, `1=LRef`, `2=Member`, `3=MemberFn`, `4=RRef`).
+@inline(always)
+pub fn ptr_attr_mode(attr: u32) -> u8 {
+    ((attr >> 5u32) & 0x07u32).to_u8()
+}
+
+/// True if `LF_POINTER` points to a data member or member function (`ptrmode == 2 || 3`).
+@inline(always)
+pub fn ptr_attr_is_member(attr: u32) -> bool {
+    let m: u8 = ptr_attr_mode(attr)
+    m == 2u8 || m == 3u8
+}
+
+/// Effective pointer byte size (`(attr >> 13) & 0x3F`, falling back to 4/8 for Near32/Ptr64).
+@inline(always)
+pub fn ptr_attr_size(attr: u32) -> u8 {
+    let sz: u8 = ((attr >> 13u32) & 0x3Fu32).to_u8()
+    if sz != 0u8 {
+        return sz
+    }
+    let k: u8 = ptr_attr_kind(attr)
+    if k == 0x0Cu8 {
+        8u8
+    } else if k == 0x0Au8 || k == 0x0Bu8 {
+        4u8
+    } else {
+        0u8
+    }
+}
+
+/// True if `TypeProperties` bit `0x0200` (`hasuniquename`) is set.
+@inline(always)
+pub fn type_props_has_unique_name(props: u16) -> bool {
+    (props & 0x0200u16) != 0u16
+}
+
+/// True if `TypeProperties` bit `0x0080` (`fwdref`) is set.
+@inline(always)
+pub fn type_props_is_forward_ref(props: u16) -> bool {
+    (props & 0x0080u16) != 0u16
+}
+
+/// Extract access protection from `FieldAttributes` (`0=None, 1=Private, 2=Protected, 3=Public`).
+@inline(always)
+pub fn field_attr_access(attr: u16) -> u8 {
+    (attr & 0x0003u16).to_u8()
+}
+
+/// True if `FieldAttributes` method property is `CV_MTintro` (`4`) or `CV_MTpureintro` (`6`).
+@inline(always)
+pub fn field_attr_is_intro_virtual(attr: u16) -> bool {
+    let mp: u16 = (attr >> 2u16) & 0x07u16
+    mp == 4u16 || mp == 6u16
+}
+
+@inline(always)
+priv fn optional_type_index(raw: u32) -> Option<u32> {
+    if raw == 0u32 || raw == 0xFFFFu32 {
+        .None
+    } else {
+        .Some(raw)
+    }
+}
+
+@inline(always)
+priv fn check_avail(buf_len: u64, pos: u64, need: u64) fails { PdbError } {
+    if pos > buf_len || buf_len - pos < need {
+        fail .TruncatedFile {
+            offset: pos,
+            needed: need,
+            available: if pos < buf_len { buf_len - pos } else { 0u64 },
+        }
+    }
+}
+
+/// Decode a `TypeRecord` into `TypeData` with **zero heap allocations**.
+pub fn TypeRecord.parse(rec: TypeRecord) -> TypeData fails { PdbError } {
+    let kind: u16 = rec.kind
+    let body: [u8] = rec.raw[2u64..rec.raw.len()]
+    let blen: u64 = body.len()
+
+    if kind == LF_MODIFIER {
+        check_avail(blen, 0u64, 6u64)?
+        return .Modifier {
+            underlying_type: std.bytes.load_u32_le(body, 0u64),
+            flags: std.bytes.load_u16_le(body, 4u64),
+        }
+    } else if kind == LF_POINTER {
+        check_avail(blen, 0u64, 8u64)?
+        let underlying_type: u32 = std.bytes.load_u32_le(body, 0u64)
+        let attributes: u32 = std.bytes.load_u32_le(body, 4u64)
+        let containing_class: Option<u32> = if ptr_attr_is_member(attributes) {
+            check_avail(blen, 8u64, 4u64)?
+            .Some(std.bytes.load_u32_le(body, 8u64))
+        } else {
+            .None
+        }
+        return .Pointer { underlying_type, attributes, containing_class }
+    } else if kind == LF_PROCEDURE {
+        check_avail(blen, 0u64, 12u64)?
+        return .Procedure {
+            return_type: optional_type_index(std.bytes.load_u32_le(body, 0u64)),
+            calling_convention: body[4u64],
+            func_attributes: body[5u64],
+            parameter_count: std.bytes.load_u16_le(body, 6u64),
+            argument_list: std.bytes.load_u32_le(body, 8u64),
+        }
+    } else if kind == LF_MFUNCTION {
+        check_avail(blen, 0u64, 24u64)?
+        return .MemberFunction {
+            return_type: std.bytes.load_u32_le(body, 0u64),
+            class_type: std.bytes.load_u32_le(body, 4u64),
+            this_pointer_type: optional_type_index(std.bytes.load_u32_le(body, 8u64)),
+            calling_convention: body[12u64],
+            func_attributes: body[13u64],
+            parameter_count: std.bytes.load_u16_le(body, 14u64),
+            argument_list: std.bytes.load_u32_le(body, 16u64),
+            this_adjustment: std.bytes.load_u32_le(body, 20u64),
+        }
+    } else if kind == LF_ARGLIST {
+        check_avail(blen, 0u64, 4u64)?
+        let count: u32 = std.bytes.load_u32_le(body, 0u64)
+        let bytes_needed: u64 = count.to_u64() * 4u64
+        check_avail(blen, 4u64, bytes_needed)?
+        return .ArgList { count, args_bytes: body[4u64..4u64 + bytes_needed] }
+    } else if kind == LF_FIELDLIST {
+        return .FieldList { bytes: body }
+    } else if kind == LF_METHODLIST {
+        return .MethodList { bytes: body }
+    } else if kind == LF_BITFIELD {
+        check_avail(blen, 0u64, 6u64)?
+        return .Bitfield {
+            underlying_type: std.bytes.load_u32_le(body, 0u64),
+            length: body[4u64],
+            position: body[5u64],
+        }
+    } else if kind == LF_ARRAY || kind == LF_STRIDED_ARRAY {
+        check_avail(blen, 0u64, 8u64)?
+        let element_type: u32 = std.bytes.load_u32_le(body, 0u64)
+        let indexing_type: u32 = std.bytes.load_u32_le(body, 4u64)
+        let p: u64 = 8u64
+        let stride: Option<u32> = if kind == LF_STRIDED_ARRAY {
+            check_avail(blen, p, 4u64)?
+            let s: u32 = std.bytes.load_u32_le(body, p)
+            p += 4u64
+            .Some(s)
+        } else {
+            .None
+        }
+        let dims_start: u64 = p
+        let first_dim: (u64, u64) = parse_numeric_u64(body, p)?
+        let byte_size: u64 = first_dim.0
+        let scan: u64 = first_dim.1
+        // Validate remaining dimensions up to the terminating NUL byte + padding.
+        loop {
+            if scan >= blen {
+                fail .TruncatedFile { offset: scan, needed: 1u64, available: 0u64 }
+            }
+            if body[scan] == 0u8 {
+                let after_nul: u64 = skip_cv_padding(body, scan + 1u64)?
+                if after_nul != blen {
+                    fail .InvalidTypeRecord { offset: after_nul, len: rec.raw.len().to_u16() }
+                }
+                break
+            }
+            let next_dim: (u64, u64) = parse_numeric_u64(body, scan)?
+            scan = next_dim.1
+        }
+        return .Array {
+            element_type,
+            indexing_type,
+            stride,
+            byte_size,
+            dims_bytes: body[dims_start..scan],
+        }
+    } else if kind == LF_CLASS || kind == LF_STRUCTURE || kind == LF_INTERFACE {
+        check_avail(blen, 0u64, 16u64)?
+        let ck: ClassKind = if kind == LF_CLASS {
+            .Class
+        } else if kind == LF_STRUCTURE {
+            .Struct
+        } else {
+            .Interface
+        }
+        let count: u16 = std.bytes.load_u16_le(body, 0u64)
+        let properties: u16 = std.bytes.load_u16_le(body, 2u64)
+        let fields: Option<u32> = optional_type_index(std.bytes.load_u32_le(body, 4u64))
+        let derived_from: Option<u32> = optional_type_index(std.bytes.load_u32_le(body, 8u64))
+        let vtable_shape: Option<u32> = optional_type_index(std.bytes.load_u32_le(body, 12u64))
+        let sz_res: (u64, u64) = parse_numeric_u64(body, 16u64)?
+        let name_res: ([u8], u64) = read_cstr_at(body, sz_res.1)?
+        let unique_name: Option<[u8]> = if type_props_has_unique_name(properties) {
+            let un_res: ([u8], u64) = read_cstr_at(body, name_res.1)?
+            .Some(un_res.0)
+        } else {
+            .None
+        }
+        return .Class {
+            kind: ck,
+            count,
+            properties,
+            fields,
+            derived_from,
+            vtable_shape,
+            size: sz_res.0,
+            name: name_res.0,
+            unique_name,
+        }
+    } else if kind == LF_STRUCTURE19 {
+        check_avail(blen, 0u64, 18u64)?
+        let properties: u16 = std.bytes.load_u32_le(body, 0u64).to_u16()
+        let fields: Option<u32> = optional_type_index(std.bytes.load_u32_le(body, 4u64))
+        let derived_from: Option<u32> = optional_type_index(std.bytes.load_u32_le(body, 8u64))
+        let vtable_shape: Option<u32> = optional_type_index(std.bytes.load_u32_le(body, 12u64))
+        let count: u16 = std.bytes.load_u16_le(body, 16u64)
+        let sz_res: (u64, u64) = parse_numeric_u64(body, 18u64)?
+        let name_res: ([u8], u64) = read_cstr_at(body, sz_res.1)?
+        let unique_name: Option<[u8]> = if type_props_has_unique_name(properties) {
+            let un_res: ([u8], u64) = read_cstr_at(body, name_res.1)?
+            .Some(un_res.0)
+        } else {
+            .None
+        }
+        return .Class {
+            kind: .Struct,
+            count,
+            properties,
+            fields,
+            derived_from,
+            vtable_shape,
+            size: sz_res.0,
+            name: name_res.0,
+            unique_name,
+        }
+    } else if kind == LF_UNION {
+        check_avail(blen, 0u64, 8u64)?
+        let count: u16 = std.bytes.load_u16_le(body, 0u64)
+        let properties: u16 = std.bytes.load_u16_le(body, 2u64)
+        let fields: u32 = std.bytes.load_u32_le(body, 4u64)
+        let sz_res: (u64, u64) = parse_numeric_u64(body, 8u64)?
+        let name_res: ([u8], u64) = read_cstr_at(body, sz_res.1)?
+        let unique_name: Option<[u8]> = if type_props_has_unique_name(properties) {
+            let un_res: ([u8], u64) = read_cstr_at(body, name_res.1)?
+            .Some(un_res.0)
+        } else {
+            .None
+        }
+        return .Union {
+            count,
+            properties,
+            fields,
+            size: sz_res.0,
+            name: name_res.0,
+            unique_name,
+        }
+    } else if kind == LF_ENUM {
+        check_avail(blen, 0u64, 12u64)?
+        let count: u16 = std.bytes.load_u16_le(body, 0u64)
+        let properties: u16 = std.bytes.load_u16_le(body, 2u64)
+        let underlying_type: u32 = std.bytes.load_u32_le(body, 4u64)
+        let fields: u32 = std.bytes.load_u32_le(body, 8u64)
+        let name_res: ([u8], u64) = read_cstr_at(body, 12u64)?
+        let unique_name: Option<[u8]> = if type_props_has_unique_name(properties) {
+            let un_res: ([u8], u64) = read_cstr_at(body, name_res.1)?
+            .Some(un_res.0)
+        } else {
+            .None
+        }
+        return .Enumeration {
+            count,
+            properties,
+            underlying_type,
+            fields,
+            name: name_res.0,
+            unique_name,
+        }
+    } else if kind == LF_FUNC_ID {
+        check_avail(blen, 0u64, 8u64)?
+        let raw_scope: u32 = std.bytes.load_u32_le(body, 0u64)
+        let scope: Option<u32> = if raw_scope == 0u32 { .None } else { .Some(raw_scope) }
+        let function_type: u32 = std.bytes.load_u32_le(body, 4u64)
+        let name_res: ([u8], u64) = read_cstr_at(body, 8u64)?
+        return .FuncId { scope, function_type, name: name_res.0 }
+    } else if kind == LF_MFUNC_ID {
+        check_avail(blen, 0u64, 8u64)?
+        let parent: u32 = std.bytes.load_u32_le(body, 0u64)
+        let function_type: u32 = std.bytes.load_u32_le(body, 4u64)
+        let name_res: ([u8], u64) = read_cstr_at(body, 8u64)?
+        return .MemberFuncId { parent, function_type, name: name_res.0 }
+    } else if kind == LF_STRING_ID {
+        check_avail(blen, 0u64, 4u64)?
+        let raw_sub: u32 = std.bytes.load_u32_le(body, 0u64)
+        let substrings: Option<u32> = if raw_sub == 0u32 { .None } else { .Some(raw_sub) }
+        let name_res: ([u8], u64) = read_cstr_at(body, 4u64)?
+        return .StringId { substrings, name: name_res.0 }
+    }
+
+    .Unknown { kind, body }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Sub-Iterators: ArgListIter, ArrayDimIter, MethodListIter, FieldIter
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` iterator over `TypeIndex` arguments in `LF_ARGLIST`.
+@derive(Copy)
+pub struct ArgListIter {
+    priv bytes: [u8]
+    priv pos: u64
+}
+
+/// Construct an `ArgListIter` over `TypeData.ArgList.args_bytes`.
+@inline(always)
+pub fn ArgListIter.new(args_bytes: [u8]) -> ArgListIter {
+    ArgListIter { bytes: args_bytes, pos: 0u64 }
+}
+
+/// Yield the next `u32` `TypeIndex` from an `LF_ARGLIST`.
+@inline(always)
+pub fn ArgListIter.next(mut it: ArgListIter) -> Option<u32> {
+    if it.pos + 4u64 > it.bytes.len() {
+        return .None
+    }
+    let idx: u32 = std.bytes.load_u32_le(it.bytes, it.pos)
+    it.pos += 4u64
+    .Some(idx)
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over byte dimensions in `LF_ARRAY`.
+@derive(Copy)
+pub struct ArrayDimIter {
+    priv bytes: [u8]
+    priv pos: u64
+}
+
+/// Construct an `ArrayDimIter` over `TypeData.Array.dims_bytes`.
+@inline(always)
+pub fn ArrayDimIter.new(dims_bytes: [u8]) -> ArrayDimIter {
+    ArrayDimIter { bytes: dims_bytes, pos: 0u64 }
+}
+
+/// Yield the next dimension (`u64` byte size) from an `LF_ARRAY`.
+pub fn ArrayDimIter.next(mut it: ArrayDimIter) -> Option<u64> fails { PdbError } {
+    if it.pos >= it.bytes.len() {
+        return .None
+    }
+    let res: (u64, u64) = parse_numeric_u64(it.bytes, it.pos)?
+    it.pos = res.1
+    .Some(res.0)
+}
+
+/// One entry inside an `LF_METHODLIST` record.
+@derive(Copy, Eq, Show)
+pub struct MethodListEntry {
+    pub attributes: u16
+    pub method_type: u32
+    pub vtable_offset: Option<u32>
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over entries in `LF_METHODLIST`.
+@derive(Copy)
+pub struct MethodListIter {
+    priv bytes: [u8]
+    priv pos: u64
+}
+
+/// Construct a `MethodListIter` over `TypeData.MethodList.bytes`.
+@inline(always)
+pub fn MethodListIter.new(bytes: [u8]) -> MethodListIter {
+    MethodListIter { bytes, pos: 0u64 }
+}
+
+/// Yield the next `MethodListEntry` (zero heap allocations).
+pub fn MethodListIter.next(mut it: MethodListIter) -> Option<MethodListEntry> fails { PdbError } {
+    let n: u64 = it.bytes.len()
+    if it.pos >= n {
+        return .None
+    }
+    check_avail(n, it.pos, 8u64)?
+    let attributes: u16 = std.bytes.load_u16_le(it.bytes, it.pos)
+    // bytes [pos+2..pos+4] are padding
+    let method_type: u32 = std.bytes.load_u32_le(it.bytes, it.pos + 4u64)
+    it.pos += 8u64
+    let vtable_offset: Option<u32> = if field_attr_is_intro_virtual(attributes) {
+        check_avail(n, it.pos, 4u64)?
+        let vo: u32 = std.bytes.load_u32_le(it.bytes, it.pos)
+        it.pos += 4u64
+        .Some(vo)
+    } else {
+        .None
+    }
+    .Some(MethodListEntry { attributes, method_type, vtable_offset })
+}
+
+/// One decoded field sub-record inside `LF_FIELDLIST` (zero heap allocations).
+@derive(Copy)
+pub enum FieldEntry {
+    /// `LF_MEMBER` (`0x150D`): non-static data member.
+    Member { pub attributes: u16, pub field_type: u32, pub offset: u64, pub name: [u8] }
+    /// `LF_ENUMERATE` (`0x1502`): enum variant with signed/unsigned numeric value.
+    Enumerate { pub attributes: u16, pub value: NumericValue, pub name: [u8] }
+    /// `LF_STMEMBER` (`0x150E`): static data member.
+    StaticMember { pub attributes: u16, pub field_type: u32, pub name: [u8] }
+    /// `LF_BCLASS` (`0x1400`) / `LF_BINTERFACE` (`0x151A`): direct base class.
+    BaseClass { pub attributes: u16, pub base_class: u32, pub offset: u64 }
+    /// `LF_VBCLASS` (`0x1401`) / `LF_IVBCLASS` (`0x1402`): virtual base class.
+    VirtualBaseClass {
+        pub direct: bool,
+        pub attributes: u16,
+        pub base_class: u32,
+        pub base_pointer: u32,
+        pub base_pointer_offset: u64,
+        pub virtual_base_offset: u64,
+    }
+    /// `LF_NESTTYPE` (`0x1510`) / `LF_NESTTYPEEX` (`0x1512`): nested type declaration.
+    NestedType { pub attributes: u16, pub nested_type: u32, pub name: [u8] }
+    /// `LF_METHOD` (`0x150F`): overloaded method group referencing an `LF_METHODLIST`.
+    OverloadedMethod { pub count: u16, pub method_list: u32, pub name: [u8] }
+    /// `LF_ONEMETHOD` (`0x1511`): non-overloaded member function.
+    OneMethod {
+        pub attributes: u16,
+        pub method_type: u32,
+        pub vtable_offset: Option<u32>,
+        pub name: [u8],
+    }
+    /// `LF_VFUNCTAB` (`0x1409`): virtual function table pointer.
+    VFuncTab { pub table_type: u32 }
+    /// `LF_INDEX` (`0x1404`): continuation pointing to another `LF_FIELDLIST`.
+    Continuation { pub next_field_list: u32 }
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over sub-records inside `LF_FIELDLIST`.
+@derive(Copy)
+pub struct FieldIter {
+    priv bytes: [u8]
+    priv pos: u64
+}
+
+/// Construct a `FieldIter` over `TypeData.FieldList.bytes`.
+@inline(always)
+pub fn FieldIter.new(bytes: [u8]) -> FieldIter {
+    FieldIter { bytes, pos: 0u64 }
+}
+
+/// Advance `FieldIter` to the next `FieldEntry`, skipping CodeView padding (`0xF0..0xFF`).
+///
+/// Performs zero heap allocations.
+pub fn FieldIter.next(mut it: FieldIter) -> Option<FieldEntry> fails { PdbError } {
+    let n: u64 = it.bytes.len()
+    if it.pos >= n {
+        return .None
+    }
+    let p: u64 = skip_cv_padding(it.bytes, it.pos)?
+    if p >= n {
+        it.pos = p
+        return .None
+    }
+    check_avail(n, p, 2u64)?
+    let leaf: u16 = std.bytes.load_u16_le(it.bytes, p)
+    p += 2u64
+
+    let entry: FieldEntry = if leaf == LF_MEMBER {
+        check_avail(n, p, 6u64)?
+        let attributes: u16 = std.bytes.load_u16_le(it.bytes, p)
+        let field_type: u32 = std.bytes.load_u32_le(it.bytes, p + 2u64)
+        let off_res: (u64, u64) = parse_numeric_u64(it.bytes, p + 6u64)?
+        let name_res: ([u8], u64) = read_cstr_at(it.bytes, off_res.1)?
+        p = name_res.1
+        .Member { attributes, field_type, offset: off_res.0, name: name_res.0 }
+    } else if leaf == LF_ENUMERATE {
+        check_avail(n, p, 2u64)?
+        let attributes: u16 = std.bytes.load_u16_le(it.bytes, p)
+        let val_res: (NumericValue, u64) = parse_numeric_leaf(it.bytes, p + 2u64)?
+        let name_res: ([u8], u64) = read_cstr_at(it.bytes, val_res.1)?
+        p = name_res.1
+        .Enumerate { attributes, value: val_res.0, name: name_res.0 }
+    } else if leaf == LF_STMEMBER {
+        check_avail(n, p, 6u64)?
+        let attributes: u16 = std.bytes.load_u16_le(it.bytes, p)
+        let field_type: u32 = std.bytes.load_u32_le(it.bytes, p + 2u64)
+        let name_res: ([u8], u64) = read_cstr_at(it.bytes, p + 6u64)?
+        p = name_res.1
+        .StaticMember { attributes, field_type, name: name_res.0 }
+    } else if leaf == LF_BCLASS || leaf == LF_BINTERFACE {
+        check_avail(n, p, 6u64)?
+        let attributes: u16 = std.bytes.load_u16_le(it.bytes, p)
+        let base_class: u32 = std.bytes.load_u32_le(it.bytes, p + 2u64)
+        let off_res: (u64, u64) = parse_numeric_u64(it.bytes, p + 6u64)?
+        p = off_res.1
+        .BaseClass { attributes, base_class, offset: off_res.0 }
+    } else if leaf == LF_VBCLASS || leaf == LF_IVBCLASS {
+        check_avail(n, p, 10u64)?
+        let attributes: u16 = std.bytes.load_u16_le(it.bytes, p)
+        let base_class: u32 = std.bytes.load_u32_le(it.bytes, p + 2u64)
+        let base_pointer: u32 = std.bytes.load_u32_le(it.bytes, p + 6u64)
+        let bpo_res: (u64, u64) = parse_numeric_u64(it.bytes, p + 10u64)?
+        let vbo_res: (u64, u64) = parse_numeric_u64(it.bytes, bpo_res.1)?
+        p = vbo_res.1
+        .VirtualBaseClass {
+            direct: leaf == LF_VBCLASS,
+            attributes,
+            base_class,
+            base_pointer,
+            base_pointer_offset: bpo_res.0,
+            virtual_base_offset: vbo_res.0,
+        }
+    } else if leaf == LF_NESTTYPE || leaf == LF_NESTTYPEEX {
+        check_avail(n, p, 6u64)?
+        let attributes: u16 = if leaf == LF_NESTTYPEEX {
+            std.bytes.load_u16_le(it.bytes, p)
+        } else {
+            0u16
+        }
+        let nested_type: u32 = std.bytes.load_u32_le(it.bytes, p + 2u64)
+        let name_res: ([u8], u64) = read_cstr_at(it.bytes, p + 6u64)?
+        p = name_res.1
+        .NestedType { attributes, nested_type, name: name_res.0 }
+    } else if leaf == LF_METHOD {
+        check_avail(n, p, 6u64)?
+        let count: u16 = std.bytes.load_u16_le(it.bytes, p)
+        let method_list: u32 = std.bytes.load_u32_le(it.bytes, p + 2u64)
+        let name_res: ([u8], u64) = read_cstr_at(it.bytes, p + 6u64)?
+        p = name_res.1
+        .OverloadedMethod { count, method_list, name: name_res.0 }
+    } else if leaf == LF_ONEMETHOD {
+        check_avail(n, p, 6u64)?
+        let attributes: u16 = std.bytes.load_u16_le(it.bytes, p)
+        let method_type: u32 = std.bytes.load_u32_le(it.bytes, p + 2u64)
+        p += 6u64
+        let vtable_offset: Option<u32> = if field_attr_is_intro_virtual(attributes) {
+            check_avail(n, p, 4u64)?
+            let vo: u32 = std.bytes.load_u32_le(it.bytes, p)
+            p += 4u64
+            .Some(vo)
+        } else {
+            .None
+        }
+        let name_res: ([u8], u64) = read_cstr_at(it.bytes, p)?
+        p = name_res.1
+        .OneMethod { attributes, method_type, vtable_offset, name: name_res.0 }
+    } else if leaf == LF_VFUNCTAB {
+        check_avail(n, p, 6u64)?
+        let table_type: u32 = std.bytes.load_u32_le(it.bytes, p + 2u64)
+        p += 6u64
+        .VFuncTab { table_type }
+    } else if leaf == LF_INDEX {
+        // CV `lfIndex` carries 2 bytes pad + 4 bytes TypeIndex (6 bytes total).
+        check_avail(n, p, 6u64)?
+        let next_field_list: u32 = std.bytes.load_u32_le(it.bytes, p + 2u64)
+        p += 6u64
+        .Continuation { next_field_list }
+    } else {
+        fail .InvalidTypeRecord { offset: p - 2u64, len: leaf }
+    }
+
+    it.pos = skip_cv_padding(it.bytes, p)?
+    .Some(entry)
+}

@@ -1,0 +1,56 @@
+/// Zero-allocation error taxonomy for Microsoft PDB / MSF v7.00 and CodeView parsing & writing.
+///
+/// Every variant is `@derive(Copy, Eq, Show)` so zero-allocation iterators and
+/// `@budget(max_heap_allocs: 0)` callers remain heap-free even on failure paths.
+namespace pdb_debug
+
+/// All recoverable failure modes in `pdb_debug`.
+@derive(Copy, Eq, Show)
+pub enum PdbError {
+    /// Input buffer ended before the required header, block, or record bytes were available.
+    TruncatedFile { pub offset: u64, pub needed: u64, pub available: u64 }
+    /// Input did not begin with the 32-byte MSF v7.00 magic signature.
+    InvalidMagic
+    /// MSF SuperBlock declared an invalid block size (must be `512`, `1024`, `2048`, or `4096`).
+    InvalidBlockSize { pub found: u32 }
+    /// MSF SuperBlock fields were structurally inconsistent.
+    InvalidSuperBlock { pub reason: u32 }
+    /// A block index was `0` (SuperBlock) or `>= num_blocks`.
+    BlockOutOfBounds { pub block: u32, pub num_blocks: u32 }
+    /// The MSF Stream Directory was truncated or structurally malformed.
+    InvalidDirectory { pub offset: u64 }
+    /// Requested stream index was `>= num_streams` (or `0xFFFF` none).
+    StreamNotFound { pub stream_index: u32 }
+    /// Requested stream had sentinel size `0xFFFFFFFF` (nil / absent stream).
+    StreamNil { pub stream_index: u32 }
+    /// Requested zero-copy slice for a stream whose blocks are not physically contiguous.
+    StreamNotContiguous { pub stream_index: u32 }
+    /// Caller-provided destination buffer was smaller than the stream's byte length.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Stream 1 (PDB Info) header was truncated or invalid.
+    InvalidPdbInfoHeader
+    /// Stream 1 Named Streams hash table was truncated or referenced out-of-bounds strings.
+    InvalidNamedStreamTable
+    /// Requested named stream was not listed in Stream 1.
+    StreamNameNotFound
+    /// Stream 3 (DBI) header was truncated or had invalid substream lengths.
+    InvalidDbiHeader
+    /// Stream 3 (DBI) header did not have `NewDBIHdr` signature `0xFFFFFFFF`.
+    UnsupportedDbiVersion { pub signature: u32, pub version: u32 }
+    /// A `ModInfo` entry in Stream 3 was truncated or misaligned.
+    InvalidModInfo { pub offset: u64 }
+    /// Stream 2 (TPI) or Stream 4 (IPI) 56-byte header was invalid.
+    InvalidTpiHeader
+    /// A CodeView type record had length `< 2` or extended past the TPI record slice.
+    InvalidTypeRecord { pub offset: u64, pub len: u16 }
+    /// A CodeView Numeric Leaf contained an unsupported or unexpected prefix (`>= 0x8000`).
+    InvalidNumericLeaf { pub prefix: u16 }
+    /// CodeView alignment padding byte (`0xF0..0xFF`) extended past the record boundary.
+    InvalidPadding { pub byte: u8 }
+    /// A CodeView symbol record had length `< 2` or extended past the symbol stream.
+    InvalidSymbolRecord { pub offset: u64, pub len: u16 }
+    /// A NUL-terminated string inside a PDB / CodeView record had no `0x00` terminator.
+    UnterminatedString { pub offset: u64 }
+    /// Invalid argument passed to a builder or encoder API.
+    InvalidInput
+}

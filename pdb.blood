@@ -1,0 +1,101 @@
+/// High-level zero-allocation PDB facade (`PdbView`) combining MSF v7.00, Stream 1
+/// (PDB Info), Stream 2/4 (TPI/IPI), Stream 3 (DBI), and the Symbol Record Stream.
+namespace pdb_debug
+
+/// Zero-allocation `@derive(Copy)` PDB reader built directly on `MsfView`.
+///
+/// For contiguous streams (standard output of `MsfWriter`, `lld-link`, and fresh
+/// `link.exe` builds), `pdb_info()`, `dbi()`, `tpi()`, `ipi()`, and `global_symbols()`
+/// operate completely zero-copy with **zero heap allocations**. For fragmented
+/// multi-block streams, `read_stream()` (allocating) or `read_stream_into()` (zero-alloc
+/// into caller buffer) seamlessly reassembles the stream before calling `PdbInfo.parse()`,
+/// `DbiStream.parse()`, `TpiStream.parse()`, or `SymbolIter.new()`.
+@derive(Copy)
+pub struct PdbView {
+    priv msf: MsfView
+}
+
+/// Open a `.pdb` byte slice as a `PdbView` (zero heap allocations).
+@inline(always)
+pub fn PdbView.open(data: [u8]) -> PdbView fails { PdbError } {
+    let msf: MsfView = MsfView.open(data)?
+    PdbView { msf }
+}
+
+/// Access the underlying `MsfView`.
+@inline(always)
+pub fn PdbView.msf(p: PdbView) -> MsfView {
+    p.msf
+}
+
+/// Parse Stream 1 (PDB Info) via zero-copy contiguous fast path.
+@inline(always)
+pub fn PdbView.pdb_info(p: PdbView) -> PdbInfo fails { PdbError } {
+    let s: [u8] = p.msf.stream_slice_contiguous(STREAM_PDB_INFO)?
+    PdbInfo.parse(s)?
+}
+
+/// Parse Stream 2 (TPI) via zero-copy contiguous fast path.
+@inline(always)
+pub fn PdbView.tpi(p: PdbView) -> TpiStream fails { PdbError } {
+    let s: [u8] = p.msf.stream_slice_contiguous(STREAM_TPI)?
+    TpiStream.parse(s)?
+}
+
+/// Parse Stream 3 (DBI) via zero-copy contiguous fast path.
+@inline(always)
+pub fn PdbView.dbi(p: PdbView) -> DbiStream fails { PdbError } {
+    let s: [u8] = p.msf.stream_slice_contiguous(STREAM_DBI)?
+    DbiStream.parse(s)?
+}
+
+/// Parse Stream 4 (IPI) via zero-copy contiguous fast path.
+@inline(always)
+pub fn PdbView.ipi(p: PdbView) -> TpiStream fails { PdbError } {
+    let s: [u8] = p.msf.stream_slice_contiguous(STREAM_IPI)?
+    TpiStream.parse(s)?
+}
+
+/// Open a zero-copy `SymbolIter` over the DBI `sym_record_stream` (global/public symbol records).
+pub fn PdbView.global_symbols(p: PdbView) -> SymbolIter fails { PdbError } {
+    let dbi_slice: [u8] = p.msf.stream_slice_contiguous(STREAM_DBI)?
+    let hdr: DbiHeader = parse_dbi_header(dbi_slice)?
+    if hdr.sym_record_stream == NIL_STREAM_INDEX {
+        fail .StreamNotFound { stream_index: NIL_STREAM_INDEX.to_u32() }
+    }
+    let sym_slice: [u8] = p.msf.stream_slice_contiguous(hdr.sym_record_stream.to_u32())?
+    SymbolIter.new(sym_slice)
+}
+
+/// Open a zero-copy `SymbolIter` over the given `sym_record_stream` index.
+@inline(always)
+pub fn PdbView.symbols_stream(p: PdbView, stream_index: u32) -> SymbolIter fails { PdbError } {
+    let sym_slice: [u8] = p.msf.stream_slice_contiguous(stream_index)?
+    SymbolIter.new(sym_slice)
+}
+
+/// Copy any stream (contiguous or fragmented) into a caller-supplied buffer (zero heap allocs).
+@inline(always)
+pub fn PdbView.read_stream_into(
+    p: PdbView,
+    stream_index: u32,
+    mut dst: [u8],
+) -> u64 fails { PdbError } {
+    p.msf.read_stream_into(stream_index, mut dst)?
+}
+
+/// Materialize any stream (contiguous or fragmented) into a `Vec<u8>`.
+@inline(always)
+pub fn PdbView.read_stream(p: PdbView, stream_index: u32) -> Vec<u8> fails { PdbError } {
+    p.msf.read_stream(stream_index)?
+}
+
+/// Lookup a named stream from Stream 1 and materialize its contents into a `Vec<u8>`.
+pub fn PdbView.read_named_stream(p: PdbView, name: [u8]) -> Vec<u8> fails { PdbError } {
+    let info_bytes: Vec<u8> = p.msf.read_stream(STREAM_PDB_INFO)?
+    let info: PdbInfo = PdbInfo.parse(info_bytes.view_of())?
+    match info.find_named_stream(name)? {
+        .Some(idx) => p.msf.read_stream(idx)?,
+        .None => fail .StreamNameNotFound,
+    }
+}

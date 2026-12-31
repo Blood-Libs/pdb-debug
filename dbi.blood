@@ -1,0 +1,516 @@
+/// Stream 3 (DBI — Debug Information Stream) parser: 64-byte `NewDBIHdr`,
+/// `MachineType`, zero-allocation `ModuleIter` (4-byte aligned `ModInfo` entries),
+/// zero-allocation `SectionContributionIter` (V60 & V2), and optional `DbiExtraStreams`.
+namespace pdb_debug
+
+/// Fixed byte length of `NewDBIHdr` (`64` bytes).
+pub const DBI_HEADER_LEN: u64 = 64u64
+
+/// Fixed byte length of the binary prefix of each `ModInfo` entry before the two C strings (`64` bytes).
+pub const DBI_MOD_INFO_FIXED_LEN: u64 = 64u64
+
+/// Fixed byte length of a `SectionContribution` entry (`28` bytes in V60; `+ 4` bytes `isect_coff` in V2).
+pub const DBI_SECTION_CONTRIB_V60_LEN: u64 = 28u64
+
+/// Mandatory `NewDBIHdr` signature (`-1i32` / `0xFFFFFFFF`).
+pub const DBI_SIGNATURE_NEW: u32 = 0xFFFF_FFFFu32
+
+/// DBI header version V41 (`930803`).
+pub const DBI_VERSION_V41: u32 = 930803u32
+
+/// DBI header version V50 (`19960307`).
+pub const DBI_VERSION_V50: u32 = 19960307u32
+
+/// DBI header version V60 (`19970606`).
+pub const DBI_VERSION_V60: u32 = 19970606u32
+
+/// DBI header version V70 (`19990903`, standard modern PDB).
+pub const DBI_VERSION_V70: u32 = 19990903u32
+
+/// DBI header version V110 (`20091201`).
+pub const DBI_VERSION_V110: u32 = 20091201u32
+
+/// Section contribution substream version V60 (`0xEFFE0000 + 19970605`).
+pub const DBI_SC_VERSION_60: u32 = 0xF12F_BA2Du32
+
+/// Section contribution substream version V2 (`0xEFFE0000 + 20140516`).
+pub const DBI_SC_VERSION_2: u32 = 0xF131_51E4u32
+
+/// Target PE/COFF machine architecture decoded from `DbiHeader.machine`.
+@derive(Copy, Eq, Show)
+pub enum MachineType {
+    Unknown
+    X86
+    Amd64
+    Arm
+    ArmNT
+    Arm64
+    Ia64
+    RiscV32
+    RiscV64
+    RiscV128
+    Ebc
+    Invalid
+    Other { pub raw: u16 }
+}
+
+/// Convert raw PE/COFF machine field (`u16`) into a `MachineType`.
+@inline(always)
+pub fn MachineType.from_u16(raw: u16) -> MachineType {
+    match raw {
+        0x0000u16 => .Unknown,
+        0x014Cu16 => .X86,
+        0x8664u16 => .Amd64,
+        0x01C0u16 => .Arm,
+        0x01C4u16 => .ArmNT,
+        0xAA64u16 => .Arm64,
+        0x0200u16 => .Ia64,
+        0x5032u16 => .RiscV32,
+        0x5064u16 => .RiscV64,
+        0x5128u16 => .RiscV128,
+        0x0EBCu16 => .Ebc,
+        0xFFFFu16 => .Invalid,
+        _ => .Other { raw },
+    }
+}
+
+/// Convert a `MachineType` back to its canonical 16-bit COFF machine code.
+@inline(always)
+pub fn MachineType.to_u16(m: MachineType) -> u16 {
+    match m {
+        .Unknown => 0x0000u16,
+        .X86 => 0x014Cu16,
+        .Amd64 => 0x8664u16,
+        .Arm => 0x01C0u16,
+        .ArmNT => 0x01C4u16,
+        .Arm64 => 0xAA64u16,
+        .Ia64 => 0x0200u16,
+        .RiscV32 => 0x5032u16,
+        .RiscV64 => 0x5064u16,
+        .RiscV128 => 0x5128u16,
+        .Ebc => 0x0EBCu16,
+        .Invalid => 0xFFFFu16,
+        .Other { raw } => raw,
+    }
+}
+
+/// Decoded 64-byte DBI Stream Header (`NewDBIHdr`).
+///
+/// Stack-allocated (0 heap allocations) and passed by borrow.
+@derive(Copy, Eq, Show)
+pub struct DbiHeader {
+    /// Signature (`0xFFFFFFFF` / `-1i32` for `NewDBIHdr`).
+    pub version_signature: u32
+    /// Version header (`DBI_VERSION_V70 = 19990903`).
+    pub version_header: u32
+    /// Original PDB age written by the linker.
+    pub age: u32
+    /// Stream index of the Global Symbol Hash Stream (`0xFFFF` if absent).
+    pub global_symbol_stream: u16
+    /// Internal PDB DLL build number bitfield.
+    pub build_number: u16
+    /// Stream index of the Public Symbol Hash Stream (`0xFFFF` if absent).
+    pub public_symbol_stream: u16
+    /// Major/minor version of `mspdb*.dll`.
+    pub pdb_dll_version: u16
+    /// Stream index of the Symbol Record Stream (contains `S_*` global/public symbol records).
+    pub sym_record_stream: u16
+    /// Rebuild version of `mspdb*.dll`.
+    pub pdb_dll_rbld: u16
+    /// Byte length of the `ModInfo` substream.
+    pub mod_info_size: u32
+    /// Byte length of the `SectionContribution` substream.
+    pub section_contribution_size: u32
+    /// Byte length of the `SectionMap` substream.
+    pub section_map_size: u32
+    /// Byte length of the `FileInfo` / `SourceInfo` substream.
+    pub source_info_size: u32
+    /// Byte length of the `TypeServerMap` substream.
+    pub type_server_map_size: u32
+    /// Index of the MFC Type Server in the TypeServerMap substream.
+    pub mfc_type_server_index: u32
+    /// Byte length of the Optional `DbgHdr` stream index table at the tail of Stream 3.
+    pub dbg_header_size: u32
+    /// Byte length of the Edit-and-Continue (`EC`) substream.
+    pub ec_substream_size: u32
+    /// DBI flags (`bit 0 = incremental`, `bit 1 = stripped`, `bit 2 = CTypes`).
+    pub flags: u16
+    /// Target PE/COFF machine architecture code (`0x8664` = AMD64, `0x014C` = x86, etc.).
+    pub machine: u16
+    /// Reserved padding (`0`).
+    pub padding: u32
+}
+
+/// Decoded `MachineType` enum for this DBI header.
+@inline(always)
+pub fn DbiHeader.machine_type(h: DbiHeader) -> MachineType {
+    MachineType.from_u16(h.machine)
+}
+
+/// True if linked incrementally (`flags & 1 != 0`).
+@inline(always)
+pub fn DbiHeader.is_incremental(h: DbiHeader) -> bool {
+    (h.flags & 0x0001u16) != 0u16
+}
+
+/// True if private debug info was stripped (`flags & 2 != 0`).
+@inline(always)
+pub fn DbiHeader.is_stripped(h: DbiHeader) -> bool {
+    (h.flags & 0x0002u16) != 0u16
+}
+
+/// Parse the 64-byte `DbiHeader` from the start of a Stream 3 slice.
+pub fn parse_dbi_header(data: [u8]) -> DbiHeader fails { PdbError } {
+    if data.len() < DBI_HEADER_LEN {
+        fail .InvalidDbiHeader
+    }
+    let version_signature: u32 = std.bytes.load_u32_le(data, 0u64)
+    let version_header: u32 = std.bytes.load_u32_le(data, 4u64)
+    if version_signature != DBI_SIGNATURE_NEW {
+        fail .UnsupportedDbiVersion { signature: version_signature, version: version_header }
+    }
+    DbiHeader {
+        version_signature,
+        version_header,
+        age: std.bytes.load_u32_le(data, 8u64),
+        global_symbol_stream: std.bytes.load_u16_le(data, 12u64),
+        build_number: std.bytes.load_u16_le(data, 14u64),
+        public_symbol_stream: std.bytes.load_u16_le(data, 16u64),
+        pdb_dll_version: std.bytes.load_u16_le(data, 18u64),
+        sym_record_stream: std.bytes.load_u16_le(data, 20u64),
+        pdb_dll_rbld: std.bytes.load_u16_le(data, 22u64),
+        mod_info_size: std.bytes.load_u32_le(data, 24u64),
+        section_contribution_size: std.bytes.load_u32_le(data, 28u64),
+        section_map_size: std.bytes.load_u32_le(data, 32u64),
+        source_info_size: std.bytes.load_u32_le(data, 36u64),
+        type_server_map_size: std.bytes.load_u32_le(data, 40u64),
+        mfc_type_server_index: std.bytes.load_u32_le(data, 44u64),
+        dbg_header_size: std.bytes.load_u32_le(data, 48u64),
+        ec_substream_size: std.bytes.load_u32_le(data, 52u64),
+        flags: std.bytes.load_u16_le(data, 56u64),
+        machine: std.bytes.load_u16_le(data, 58u64),
+        padding: std.bytes.load_u32_le(data, 60u64),
+    }
+}
+
+/// Section contribution record (`struct SC`, 28 bytes on disk).
+@derive(Copy, Eq, Show)
+pub struct SectionContribution {
+    /// 1-based PE section index.
+    pub section: u16
+    /// Byte offset within the PE section.
+    pub offset: u32
+    /// Contribution length in bytes.
+    pub size: u32
+    /// COFF section characteristics flags.
+    pub characteristics: u32
+    /// 0-based index of the contributing module in DBI `ModInfo`.
+    pub module_index: u16
+    /// CRC of contribution bytes.
+    pub data_crc: u32
+    /// CRC of relocations.
+    pub reloc_crc: u32
+}
+
+@inline(always)
+priv fn parse_section_contrib_at(buf: [u8], off: u64) -> SectionContribution {
+    SectionContribution {
+        section: std.bytes.load_u16_le(buf, off),
+        offset: std.bytes.load_u32_le(buf, off + 4u64),
+        size: std.bytes.load_u32_le(buf, off + 8u64),
+        characteristics: std.bytes.load_u32_le(buf, off + 12u64),
+        module_index: std.bytes.load_u16_le(buf, off + 16u64),
+        data_crc: std.bytes.load_u32_le(buf, off + 20u64),
+        reloc_crc: std.bytes.load_u32_le(buf, off + 24u64),
+    }
+}
+
+/// Parsed Stream 3 (DBI) header plus borrowed slices for every DBI substream.
+///
+/// Stack-allocated with zero heap allocations.
+pub struct DbiStream {
+    /// Parsed 64-byte DBI header.
+    pub header: DbiHeader
+    /// Substream 0: `ModInfo` entries.
+    pub mod_info_bytes: [u8]
+    /// Substream 1: `SectionContribution` entries.
+    pub sec_con_bytes: [u8]
+    /// Substream 2: `SectionMap`.
+    pub sec_map_bytes: [u8]
+    /// Substream 3: `FileInfo` / `SourceInfo`.
+    pub src_info_bytes: [u8]
+    /// Substream 4: `TypeServerMap`.
+    pub type_server_bytes: [u8]
+    /// Substream 5: Edit-and-Continue (`EC`) substream.
+    pub ec_bytes: [u8]
+    /// Substream 6: Optional `DbgHdr` stream index table.
+    pub dbg_hdr_bytes: [u8]
+}
+
+/// Parse Stream 3 (DBI) from a borrowed `[u8]` slice, validating all substream bounds.
+///
+/// Performs zero heap allocations.
+pub fn DbiStream.parse(data: [u8]) -> DbiStream fails { PdbError } {
+    let header: DbiHeader = parse_dbi_header(data)?
+    let n: u64 = data.len()
+    let pos: u64 = DBI_HEADER_LEN
+
+    let mod_sz: u64 = header.mod_info_size.to_u64()
+    if mod_sz > n - pos {
+        fail .InvalidDbiHeader
+    }
+    let mod_info_bytes: [u8] = data[pos..pos + mod_sz]
+    pos += mod_sz
+
+    let sc_sz: u64 = header.section_contribution_size.to_u64()
+    if sc_sz > n - pos {
+        fail .InvalidDbiHeader
+    }
+    let sec_con_bytes: [u8] = data[pos..pos + sc_sz]
+    pos += sc_sz
+
+    let sm_sz: u64 = header.section_map_size.to_u64()
+    if sm_sz > n - pos {
+        fail .InvalidDbiHeader
+    }
+    let sec_map_bytes: [u8] = data[pos..pos + sm_sz]
+    pos += sm_sz
+
+    let fi_sz: u64 = header.source_info_size.to_u64()
+    if fi_sz > n - pos {
+        fail .InvalidDbiHeader
+    }
+    let src_info_bytes: [u8] = data[pos..pos + fi_sz]
+    pos += fi_sz
+
+    let tsm_sz: u64 = header.type_server_map_size.to_u64()
+    if tsm_sz > n - pos {
+        fail .InvalidDbiHeader
+    }
+    let type_server_bytes: [u8] = data[pos..pos + tsm_sz]
+    pos += tsm_sz
+
+    let ec_sz: u64 = header.ec_substream_size.to_u64()
+    if ec_sz > n - pos {
+        fail .InvalidDbiHeader
+    }
+    let ec_bytes: [u8] = data[pos..pos + ec_sz]
+    pos += ec_sz
+
+    let dbg_sz: u64 = header.dbg_header_size.to_u64()
+    if dbg_sz > n - pos {
+        fail .InvalidDbiHeader
+    }
+    let dbg_hdr_bytes: [u8] = data[pos..pos + dbg_sz]
+
+    DbiStream {
+        header,
+        mod_info_bytes,
+        sec_con_bytes,
+        sec_map_bytes,
+        src_info_bytes,
+        type_server_bytes,
+        ec_bytes,
+        dbg_hdr_bytes,
+    }
+}
+
+/// One decoded `ModInfo` entry from the DBI `ModInfo` substream.
+///
+/// Stack-allocated with zero heap allocations (`module_name` and `object_file_name`
+/// borrow directly from the DBI stream buffer).
+pub struct ModuleInfo {
+    /// Internal runtime pointer field (normally `0` on disk).
+    pub opened: u32
+    /// First section contribution belonging to this module.
+    pub section: SectionContribution
+    /// Module flags (`bit 0 = dirty`, `bit 2 = EC`, `bits 8..15 = TSM`).
+    pub flags: u16
+    /// MSF stream index containing module-local symbols/lines (`0xFFFF` if absent).
+    pub module_stream: u16
+    /// Byte length of local symbol records in `module_stream`.
+    pub sym_byte_size: u32
+    /// Byte length of legacy C11 line-number data in `module_stream`.
+    pub c11_byte_size: u32
+    /// Byte length of C13 line-number / checksum subsections in `module_stream`.
+    pub c13_byte_size: u32
+    /// Count of source files contributing to this module.
+    pub source_file_count: u16
+    /// Unused pointer field on disk.
+    pub filename_offsets: u32
+    /// Source file name index into `/names` (for EC).
+    pub source_file_name_index: u32
+    /// Compiler PDB path index into `/names` (for EC).
+    pub pdb_file_path_name_index: u32
+    /// Module name bytes (NUL-stripped, e.g. `"obj\\main.obj"`).
+    pub module_name: [u8]
+    /// Object or static library archive path bytes (NUL-stripped).
+    pub object_file_name: [u8]
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over DBI `ModInfo` entries.
+@derive(Copy)
+pub struct ModuleIter {
+    priv buf: [u8]
+    priv pos: u64
+}
+
+/// Create a zero-allocation `ModuleIter` directly over a `ModInfo` substream slice.
+@inline(always)
+pub fn ModuleIter.new(mod_info_bytes: [u8]) -> ModuleIter {
+    ModuleIter { buf: mod_info_bytes, pos: 0u64 }
+}
+
+/// Create a zero-allocation `ModuleIter` from a parsed `DbiStream`.
+@inline(always)
+pub fn DbiStream.modules(dbi: DbiStream) -> ModuleIter {
+    ModuleIter { buf: dbi.mod_info_bytes, pos: 0u64 }
+}
+
+/// Advance `ModuleIter` to the next `ModuleInfo` entry (handling 4-byte alignment padding).
+///
+/// Performs zero heap allocations.
+pub fn ModuleIter.next(mut it: ModuleIter) -> Option<ModuleInfo> fails { PdbError } {
+    let n: u64 = it.buf.len()
+    if it.pos >= n {
+        return .None
+    }
+    let start: u64 = it.pos
+    if n - start < DBI_MOD_INFO_FIXED_LEN {
+        fail .InvalidModInfo { offset: start }
+    }
+
+    let opened: u32 = std.bytes.load_u32_le(it.buf, start)
+    let section: SectionContribution = parse_section_contrib_at(it.buf, start + 4u64)
+    let flags: u16 = std.bytes.load_u16_le(it.buf, start + 32u64)
+    let module_stream: u16 = std.bytes.load_u16_le(it.buf, start + 34u64)
+    let sym_byte_size: u32 = std.bytes.load_u32_le(it.buf, start + 36u64)
+    let c11_byte_size: u32 = std.bytes.load_u32_le(it.buf, start + 40u64)
+    let c13_byte_size: u32 = std.bytes.load_u32_le(it.buf, start + 44u64)
+    let source_file_count: u16 = std.bytes.load_u16_le(it.buf, start + 48u64)
+    let filename_offsets: u32 = std.bytes.load_u32_le(it.buf, start + 52u64)
+    let source_file_name_index: u32 = std.bytes.load_u32_le(it.buf, start + 56u64)
+    let pdb_file_path_name_index: u32 = std.bytes.load_u32_le(it.buf, start + 60u64)
+
+    let r1: ([u8], u64) = read_cstr_at(it.buf, start + DBI_MOD_INFO_FIXED_LEN)?
+    let module_name: [u8] = r1.0
+    let r2: ([u8], u64) = read_cstr_at(it.buf, r1.1)?
+    let object_file_name: [u8] = r2.0
+
+    // Align position up to the next 4-byte boundary relative to the start of the substream.
+    let aligned: u64 = (r2.1 + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    if aligned > n {
+        fail .InvalidModInfo { offset: r2.1 }
+    }
+    it.pos = aligned
+
+    .Some(ModuleInfo {
+        opened,
+        section,
+        flags,
+        module_stream,
+        sym_byte_size,
+        c11_byte_size,
+        c13_byte_size,
+        source_file_count,
+        filename_offsets,
+        source_file_name_index,
+        pdb_file_path_name_index,
+        module_name,
+        object_file_name,
+    })
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over DBI `SectionContribution` records (V60 or V2).
+@derive(Copy)
+pub struct SectionContributionIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv entry_stride: u64
+}
+
+/// Create a zero-allocation `SectionContributionIter` over a `SectionContribution` substream.
+pub fn DbiStream.section_contributions(
+    dbi: DbiStream,
+) -> SectionContributionIter fails { PdbError } {
+    let buf: [u8] = dbi.sec_con_bytes
+    if buf.len() == 0u64 {
+        return SectionContributionIter { buf, pos: 0u64, entry_stride: DBI_SECTION_CONTRIB_V60_LEN }
+    }
+    if buf.len() < 4u64 {
+        fail .InvalidDbiHeader
+    }
+    let ver: u32 = std.bytes.load_u32_le(buf, 0u64)
+    let stride: u64 = if ver == DBI_SC_VERSION_2 {
+        32u64
+    } else {
+        DBI_SECTION_CONTRIB_V60_LEN
+    }
+    SectionContributionIter { buf, pos: 4u64, entry_stride: stride }
+}
+
+/// Yield the next `SectionContribution` record (zero heap allocations).
+pub fn SectionContributionIter.next(
+    mut it: SectionContributionIter,
+) -> Option<SectionContribution> fails { PdbError } {
+    if it.pos >= it.buf.len() {
+        return .None
+    }
+    if it.buf.len() - it.pos < it.entry_stride {
+        fail .TruncatedFile {
+            offset: it.pos,
+            needed: it.entry_stride,
+            available: it.buf.len() - it.pos,
+        }
+    }
+    let sc: SectionContribution = parse_section_contrib_at(it.buf, it.pos)
+    it.pos += it.entry_stride
+    .Some(sc)
+}
+
+/// Optional `DbgHdr` stream index table appended at the end of Stream 3 (`0xFFFF` = none).
+@derive(Copy, Eq, Show)
+pub struct DbiExtraStreams {
+    pub fpo: u16
+    pub exception: u16
+    pub fixup: u16
+    pub omap_to_src: u16
+    pub omap_from_src: u16
+    pub section_headers: u16
+    pub token_rid_map: u16
+    pub xdata: u16
+    pub pdata: u16
+    pub framedata: u16
+    pub original_section_headers: u16
+}
+
+@inline(always)
+priv fn dbg_hdr_u16(buf: [u8], slot: u64) -> u16 {
+    let off: u64 = slot * 2u64
+    if off + 2u64 <= buf.len() {
+        std.bytes.load_u16_le(buf, off)
+    } else {
+        NIL_STREAM_INDEX
+    }
+}
+
+/// Parse the optional `DbgHdr` stream index table from a `DbiStream`.
+pub fn DbiStream.extra_streams(dbi: DbiStream) -> DbiExtraStreams fails { PdbError } {
+    let b: [u8] = dbi.dbg_hdr_bytes
+    if (b.len() & 1u64) != 0u64 {
+        fail .InvalidDbiHeader
+    }
+    DbiExtraStreams {
+        fpo: dbg_hdr_u16(b, 0u64),
+        exception: dbg_hdr_u16(b, 1u64),
+        fixup: dbg_hdr_u16(b, 2u64),
+        omap_to_src: dbg_hdr_u16(b, 3u64),
+        omap_from_src: dbg_hdr_u16(b, 4u64),
+        section_headers: dbg_hdr_u16(b, 5u64),
+        token_rid_map: dbg_hdr_u16(b, 6u64),
+        xdata: dbg_hdr_u16(b, 7u64),
+        pdata: dbg_hdr_u16(b, 8u64),
+        framedata: dbg_hdr_u16(b, 9u64),
+        original_section_headers: dbg_hdr_u16(b, 10u64),
+    }
+}

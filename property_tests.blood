@@ -1,0 +1,468 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `MsfView`, `PdbView`,
+/// `ModuleIter`, `TypeIter`, `FieldIter`, `SymbolIter`, plus `std.Tape` property tests
+/// and zero-trap fuzz tests on arbitrary and mutated `.pdb` images.
+namespace pdb_debug
+
+priv fn prop_eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Build a compact realistic PDB in memory for zero-alloc proof & mutation fuzzing.
+priv fn build_sample_pdb(block_size: u32, fragment: bool) -> Vec<u8> fails { PdbError } {
+    let guid: [u8; 16] = [
+        0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8,
+        0x91u8, 0xA2u8, 0xB3u8, 0xC4u8, 0xD5u8, 0xE6u8, 0xF7u8, 0x08u8,
+    ]
+    let ib: PdbInfoBuilder = PdbInfoBuilder.new(0x6555_4433u32, 3u32, guid)
+    ib.add_named_stream("/names", 6u32)
+    ib.add_named_stream("/LinkInfo", 7u32)
+    let s1: Vec<u8> = ib.build()
+
+    let tb: TpiBuilder = TpiBuilder.new()
+    let t_mod: u32 = tb.add_modifier(T_INT4, 1u16)
+    let t_ptr: u32 = tb.add_pointer(t_mod, 0x0000_000Cu32 | (8u32 << 13u32), .None)
+    let args: [u32; 2] = [T_INT4, t_ptr]
+    let t_args: u32 = tb.add_arglist(args[0u64..2u64])
+    let t_proc: u32 = tb.add_procedure(T_VOID, 0u8, 0u8, 2u16, t_args)
+    let t_arr: u32 = tb.add_array(T_UINT4, T_UINT4, 256u64)
+    let t_bf: u32 = tb.add_bitfield(T_UINT4, 4u8, 0u8)
+
+    let fl_e: FieldListBuilder = FieldListBuilder.new()
+    fl_e.add_enumerate(3u16, .U16 { value: 0u16 }, "ZERO")
+    fl_e.add_enumerate(3u16, .I16 { value: -5i16 }, "NEG_FIVE")
+    let fl_e_v: Vec<u8> = fl_e.finish()
+    let t_efl: u32 = tb.add_fieldlist(fl_e_v.view_of())
+    let t_en: u32 = tb.add_enum(2u16, 0u16, T_INT4, t_efl, "Mode", .None)
+
+    let fl_s: FieldListBuilder = FieldListBuilder.new()
+    fl_s.add_member(3u16, T_INT4, 0u64, "a")
+    fl_s.add_member(3u16, t_ptr, 8u64, "b")
+    fl_s.add_member(3u16, t_arr, 16u64, "buf")
+    fl_s.add_member(3u16, t_bf, 272u64, "bits")
+    fl_s.add_member(3u16, t_en, 276u64, "mode")
+    let fl_s_v: Vec<u8> = fl_s.finish()
+    let t_sfl: u32 = tb.add_fieldlist(fl_s_v.view_of())
+    let t_st: u32 = tb.add_record_class(.Struct, 5u16, 0u16, t_sfl, 0u32, 0u32, 280u64, "Frame", .None)
+    let _ = tb.add_union(2u16, 0u16, t_sfl, 16u64, "RawVal", .None)
+    let s2: Vec<u8> = tb.build()
+
+    let db: DbiBuilder = DbiBuilder.new(3u32, 0x8664u16, 5u16, NIL_STREAM_INDEX, NIL_STREAM_INDEX)
+    let sc0: SectionContribution = SectionContribution {
+        section: 1u16, offset: 0u32, size: 1024u32, characteristics: 0x6000_0020u32,
+        module_index: 0u16, data_crc: 0x1111u32, reloc_crc: 0u32,
+    }
+    db.add_module(sc0, NIL_STREAM_INDEX, 128u32, 0u32, 64u32, 3u16, "src\\core.obj", "lib\\core.lib")
+    db.add_module(sc0, NIL_STREAM_INDEX, 256u32, 0u32, 96u32, 5u16, "src\\net.obj", "src\\net.obj")
+    db.add_section_contribution(sc0)
+    let s3: Vec<u8> = db.build()
+
+    let ipi_b: TpiBuilder = TpiBuilder.new()
+    let s4: Vec<u8> = ipi_b.build()
+
+    let sb: SymbolBuilder = SymbolBuilder.new()
+    let _ = sb.add_objname(1u32, "src\\core.obj")
+    let _ = sb.add_compile3(1u8, 0x20u16, 0xD0u16, 19u16, 30u16, 100u16, 0u16, 19u16, 30u16, 100u16, 0u16, "MSVC")
+    let _ = sb.add_public(CVPSF_CODE | CVPSF_FUNCTION, 0x1000u32, 1u16, "core_init")
+    let _ = sb.add_data(true, t_st, 0x4000u32, 2u16, "g_frame")
+    let _ = sb.add_proc(.Global, 0u32, 0u32, 0u32, 0x40u32, 4u32, 0x3Cu32, t_proc, 0x1000u32, 1u16, 0u8, "core_init")
+    let _ = sb.add_scope_end()
+    let _ = sb.add_udt(t_st, "Frame")
+    let _ = sb.add_constant(T_INT4, .U16 { value: 42u16 }, "MAGIC_VER")
+    let s5: Vec<u8> = sb.build()
+
+    let w: MsfWriter = MsfWriter.new(block_size)?
+    w.set_stream(0u32, "")
+    w.set_stream(1u32, s1.view_of())
+    w.set_stream(2u32, s2.view_of())
+    w.set_stream(3u32, s3.view_of())
+    w.set_stream(4u32, s4.view_of())
+    w.set_stream(5u32, s5.view_of())
+    w.set_stream(6u32, "names-data")
+    w.set_stream(7u32, "link-data")
+    if fragment { w.finish_fragmented() } else { w.finish() }
+}
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_pdb_walk(data: [u8]) -> (u64, u64, u64, u64, u64) fails { PdbError } {
+    let pdb: PdbView = PdbView.open(data)?
+    let acc: u64 = 0u64
+
+    // Stream 1: PDB Info + Named Streams
+    let info: PdbInfo = pdb.pdb_info()?
+    acc = acc * 31u64 + info.version.to_u64() + info.age.to_u64() + info.signature.to_u64()
+    let ns_it: NamedStreamIter = info.named_streams()
+    let ns_count: u64 = 0u64
+    loop {
+        match ns_it.next()? {
+            .Some(ns) => {
+                ns_count += 1u64
+                acc = acc * 31u64 + ns.stream_index.to_u64() + ns.name.len()
+            },
+            .None => break,
+        }
+    }
+
+    // Stream 3: DBI + ModuleIter + SectionContributionIter
+    let dbi: DbiStream = pdb.dbi()?
+    acc = acc * 31u64 + dbi.header.machine.to_u64()
+    let mod_it: ModuleIter = dbi.modules()
+    let mod_count: u64 = 0u64
+    loop {
+        match mod_it.next()? {
+            .Some(m) => {
+                mod_count += 1u64
+                acc = acc * 31u64 + m.module_name.len() + m.object_file_name.len() + m.sym_byte_size.to_u64()
+            },
+            .None => break,
+        }
+    }
+    let sc_it: SectionContributionIter = dbi.section_contributions()?
+    loop {
+        match sc_it.next()? {
+            .Some(sc) => {
+                acc = acc * 31u64 + sc.size.to_u64()
+            },
+            .None => break,
+        }
+    }
+
+    // Stream 2: TPI + TypeIter + FieldIter + ArgListIter
+    let tpi: TpiStream = pdb.tpi()?
+    let type_it: TypeIter = tpi.iter()
+    let type_count: u64 = 0u64
+    let field_count: u64 = 0u64
+    loop {
+        match type_it.next()? {
+            .Some(rec) => {
+                type_count += 1u64
+                let td: TypeData = rec.parse()?
+                match td {
+                    .FieldList { bytes } => {
+                        let fit: FieldIter = FieldIter.new(bytes)
+                        loop {
+                            match fit.next()? {
+                                .Some(fe) => {
+                                    field_count += 1u64
+                                    match fe {
+                                        .Member { offset, name, .. } => {
+                                            acc = acc * 31u64 + offset + name.len()
+                                        },
+                                        .Enumerate { value, name, .. } => {
+                                            acc = acc * 31u64 + value.to_u64_bits() + name.len()
+                                        },
+                                        _ => acc += 1u64,
+                                    }
+                                },
+                                .None => break,
+                            }
+                        }
+                    },
+                    .ArgList { args_bytes, .. } => {
+                        let ait: ArgListIter = ArgListIter.new(args_bytes)
+                        loop {
+                            match ait.next() {
+                                .Some(ti) => acc = acc * 31u64 + ti.to_u64(),
+                                .None => break,
+                            }
+                        }
+                    },
+                    .Class { size, name, .. } => acc = acc * 31u64 + size + name.len(),
+                    .Union { size, name, .. } => acc = acc * 31u64 + size + name.len(),
+                    .Enumeration { count, name, .. } => acc = acc * 31u64 + count.to_u64() + name.len(),
+                    .Array { byte_size, .. } => acc = acc * 31u64 + byte_size,
+                    _ => acc = acc * 31u64 + rec.kind.to_u64(),
+                }
+            },
+            .None => break,
+        }
+    }
+
+    // Stream 5: SymbolIter
+    let sym_it: SymbolIter = pdb.global_symbols()?
+    let sym_count: u64 = 0u64
+    loop {
+        match sym_it.next()? {
+            .Some(sr) => {
+                sym_count += 1u64
+                let sd: SymbolData = sr.parse()?
+                match sd {
+                    .Public { offset, name, .. } => acc = acc * 31u64 + offset.to_u64() + name.len(),
+                    .Data { offset, name, .. } => acc = acc * 31u64 + offset.to_u64() + name.len(),
+                    .Procedure { code_len, name, .. } => acc = acc * 31u64 + code_len.to_u64() + name.len(),
+                    .UserDefinedType { type_index, name } => acc = acc * 31u64 + type_index.to_u64() + name.len(),
+                    .Constant { value, name, .. } => acc = acc * 31u64 + value.to_u64_bits() + name.len(),
+                    .ObjName { name, .. } => acc = acc * 31u64 + name.len(),
+                    .Compile3 { version_string, .. } => acc = acc * 31u64 + version_string.len(),
+                    _ => acc += 1u64,
+                }
+            },
+            .None => break,
+        }
+    }
+
+    (ns_count, mod_count, type_count, field_count, sym_count + (acc & 0u64))
+}
+
+test "budget_zero_alloc_full_pdb_walk_iterators" {
+    let raw: Vec<u8> = build_sample_pdb(4096u32, false)?
+    let res: (u64, u64, u64, u64, u64) = zero_alloc_full_pdb_walk(raw.view_of())?
+    assert res.0 == 2u64 // named streams
+    assert res.1 == 2u64 // modules
+    assert res.2 == 11u64 // TPI records
+    assert res.3 == 7u64 // field list entries
+    assert res.4 == 8u64 // symbol records
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_read_fragmented_into_stack(data: [u8], stream_idx: u32) -> u64 fails { PdbError } {
+    let msf: MsfView = MsfView.open(data)?
+    let scratch: [u8; 4096] = [0u8; 4096]
+    msf.read_stream_into(stream_idx, mut scratch[0u64..4096u64])?
+}
+
+test "budget_zero_alloc_fragmented_stream_read_into_stack" {
+    let raw: Vec<u8> = build_sample_pdb(512u32, true)?
+    let len2: u64 = zero_alloc_read_fragmented_into_stack(raw.view_of(), STREAM_TPI)?
+    assert len2 > 56u64
+    let len5: u64 = zero_alloc_read_fragmented_into_stack(raw.view_of(), 5u32)?
+    assert len5 > 32u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Tests
+// ---------------------------------------------------------------------------
+
+test "prop_numeric_u64_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tier: u64 = t.pick(4u64)
+    let val: u64 = if tier == 0u64 {
+        t.pick(0x8000u64)
+    } else if tier == 1u64 {
+        0x8000u64 + t.pick(0x8000u64)
+    } else if tier == 2u64 {
+        0x1_0000u64 + t.pick(0x1000_0000u64)
+    } else {
+        0x1_0000_0000u64 + (t.pick(0xFFFF_FFFFu64) << 8u64)
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_numeric_u64(mut b, val)
+    let raw: Vec<u8> = b.into_vec()
+    let dec: (u64, u64) = parse_numeric_u64(raw.view_of(), 0u64)?
+    assert dec.0 == val
+    assert dec.1 == raw.len()
+}
+
+test "prop_msf_roundtrip_contiguous_and_fragmented" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let bs_idx: u64 = t.pick(4u64)
+    let bs: u32 = if bs_idx == 0u64 {
+        512u32
+    } else if bs_idx == 1u64 {
+        1024u32
+    } else if bs_idx == 2u64 {
+        2048u32
+    } else {
+        4096u32
+    }
+    let fragment: bool = t.pick(2u64) == 1u64
+    let w: MsfWriter = MsfWriter.new(bs)?
+    let n_streams: u64 = 1u64 + t.pick(8u64)
+    let lens: Vec<u64> = Vec.new<u64>()
+    let nils: Vec<bool> = Vec.new<bool>()
+    let salts: Vec<u64> = Vec.new<u64>()
+
+    let i: u64 = 0u64
+    while i < n_streams {
+        let kind: u64 = t.pick(4u64)
+        if kind == 0u64 {
+            let _ = w.add_nil_stream()
+            lens.push(0u64)
+            nils.push(true)
+            salts.push(0u64)
+        } else {
+            let sz: u64 = if kind == 1u64 {
+                0u64
+            } else {
+                1u64 + t.pick(bs.to_u64() * 2u64 + 128u64)
+            }
+            let salt: u64 = t.pick(251u64)
+            let p: Vec<u8> = Vec.with_capacity<u8>(sz)
+            let k: u64 = 0u64
+            while k < sz {
+                p.push(((k * 17u64 + salt) & 0xFFu64).to_u8())
+                k += 1u64
+            }
+            let _ = w.add_stream(p.view_of())
+            lens.push(sz)
+            nils.push(false)
+            salts.push(salt)
+        }
+        i += 1u64
+    }
+
+    let raw: Vec<u8> = if fragment { w.finish_fragmented() } else { w.finish() }
+    let msf: MsfView = MsfView.open(raw.view_of())?
+    assert msf.block_size() == bs
+    assert msf.num_streams() == n_streams.to_u32()
+
+    let j: u64 = 0u64
+    while j < n_streams {
+        if nils[j] {
+            assert msf.is_nil_stream(j.to_u32())
+        } else {
+            let got: Vec<u8> = msf.read_stream(j.to_u32())?
+            assert got.len() == lens[j]
+            let salt: u64 = salts[j]
+            let k: u64 = 0u64
+            while k < got.len() {
+                assert got[k] == ((k * 17u64 + salt) & 0xFFu64).to_u8()
+                k += 1u64
+            }
+        }
+        j += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests (Arbitrary Bytes & Mutated Valid PDBs)
+// ---------------------------------------------------------------------------
+
+priv fn exercise_untrusted_pdb(buf: [u8]) -> u64 {
+    let probes: u64 = 0u64
+
+    // Exercise individual stream parsers directly on raw bytes
+    let r_info: Result<PdbInfo, PdbError> = try PdbInfo.parse(buf)
+    if r_info is .Ok(info) {
+        let nit: NamedStreamIter = info.named_streams()
+        let c: u64 = 0u64
+        while c < 32u64 {
+            let step: Result<Option<NamedStream>, PdbError> = try nit.next()
+            if !(step is .Ok(.Some(_))) {
+                break
+            }
+            c += 1u64
+        }
+    }
+    probes += 1u64
+
+    let r_dbi: Result<DbiStream, PdbError> = try DbiStream.parse(buf)
+    if r_dbi is .Ok(dbi) {
+        let mit: ModuleIter = dbi.modules()
+        let c: u64 = 0u64
+        while c < 32u64 {
+            let step: Result<Option<ModuleInfo>, PdbError> = try mit.next()
+            if !(step is .Ok(.Some(_))) {
+                break
+            }
+            c += 1u64
+        }
+    }
+    probes += 1u64
+
+    let r_tpi: Result<TpiStream, PdbError> = try TpiStream.parse(buf)
+    if r_tpi is .Ok(tpi) {
+        let tit: TypeIter = tpi.iter()
+        let c: u64 = 0u64
+        while c < 64u64 {
+            let step: Result<Option<TypeRecord>, PdbError> = try tit.next()
+            if step is .Ok(.Some(rec)) {
+                let pt: Result<TypeData, PdbError> = try rec.parse()
+                if pt is .Ok(.FieldList { bytes }) {
+                    let fit: FieldIter = FieldIter.new(bytes)
+                    let fc: u64 = 0u64
+                    while fc < 32u64 {
+                        let fs: Result<Option<FieldEntry>, PdbError> = try fit.next()
+                        if !(fs is .Ok(.Some(_))) {
+                            break
+                        }
+                        fc += 1u64
+                    }
+                }
+            } else {
+                break
+            }
+            c += 1u64
+        }
+    }
+    probes += 1u64
+
+    let sit: SymbolIter = SymbolIter.new(buf)
+    let sc: u64 = 0u64
+    while sc < 64u64 {
+        let step: Result<Option<SymbolRecord>, PdbError> = try sit.next()
+        if step is .Ok(.Some(sr)) {
+            let _ = try sr.parse()
+        } else {
+            break
+        }
+        sc += 1u64
+    }
+    probes += 1u64
+
+    // Exercise full MSF + PDB container
+    let r_pdb: Result<PdbView, PdbError> = try PdbView.open(buf)
+    if r_pdb is .Ok(pdb) {
+        let _ = try zero_alloc_full_pdb_walk(buf)
+        let ns: u32 = pdb.msf().num_streams()
+        let limit: u32 = if ns < 8u32 { ns } else { 8u32 }
+        let si: u32 = 0u32
+        while si < limit {
+            let _ = try pdb.msf().stream_contiguous(si)
+            si += 1u32
+        }
+    }
+    probes += 1u64
+    probes
+}
+
+test "fuzz_zero_trap_arbitrary_bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(2048u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    if t.pick(2u64) == 1u64 && buf.len() >= 32u64 {
+        let m: u64 = 0u64
+        while m < 32u64 {
+            buf[m] = MSF7_MAGIC[m]
+            m += 1u64
+        }
+    }
+    let probes: u64 = exercise_untrusted_pdb(buf.view_of())
+    assert probes == 5u64
+}
+
+test "fuzz_zero_trap_mutated_valid_pdb" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let bs: u32 = if t.pick(2u64) == 0u64 { 512u32 } else { 4096u32 }
+    let raw: Vec<u8> = build_sample_pdb(bs, false)?
+    let mutations: u64 = 1u64 + t.pick(12u64)
+    let m: u64 = 0u64
+    while m < mutations {
+        let pos: u64 = t.pick(raw.len())
+        raw[pos] = t.pick(256u64).to_u8()
+        m += 1u64
+    }
+    let slice_len: u64 = if t.pick(4u64) == 0u64 { t.pick(raw.len() + 1u64) } else { raw.len() }
+    let probes: u64 = exercise_untrusted_pdb(raw[0u64..slice_len])
+    assert probes == 5u64
+    assert prop_eq_bytes(MSF7_MAGIC[0u64..4u64], "Micr")
+}

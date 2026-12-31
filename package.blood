@@ -1,0 +1,14 @@
+/// Pure Blood zero-allocation parser and canonical writer for Microsoft Windows
+/// PDB / MSF v7.00 (Program Database) debugging symbol archives — MSF Multi-Stream
+/// File v7.00, Stream 1 PDB Info (GUID/Age/Named Streams), Stream 3 DBI (Header,
+/// Modules, Section Contributions, Extra Streams), Stream 2/4 TPI & IPI CodeView
+/// Type Records (`LF_*` + `LF_FIELDLIST` + Numeric Leaves), CodeView Symbol Records
+/// (`S_*`), and canonical MSF v7.00 + stream builders.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "pdb_debug"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

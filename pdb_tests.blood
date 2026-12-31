@@ -1,0 +1,1628 @@
+/// Comprehensive unit and integration test suite for `pdb_debug` covering MSF v7.00
+/// (all block sizes, nil/empty/multi-block/fragmented streams, multi-block directory),
+/// Stream 1 PDB Info & Named Streams, Stream 3 DBI + ModuleIter + SectionContributionIter,
+/// Stream 2/4 TPI & IPI (all `LF_*` records, `LF_FIELDLIST`, Numeric Leaves, padding),
+/// Symbol Records (`S_*`), error rejections, and complete writer -> reader round-trips.
+namespace pdb_debug
+
+priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn pattern_vec(len: u64, salt: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        v.push(((i * 37u64 + salt * 13u64 + 7u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// 1. MSF v7.00 Tests (Block Sizes, Nil, Empty, Multi-Block, Fragmented, Multi-Block Dir)
+// ---------------------------------------------------------------------------
+
+test "msf_all_valid_block_sizes_512_1024_2048_4096" {
+    let sizes: [u32; 4] = [512u32, 1024u32, 2048u32, 4096u32]
+    let si: u64 = 0u64
+    while si < 4u64 {
+        let bs: u32 = sizes[si]
+        let w: MsfWriter = MsfWriter.new(bs)?
+        let p0: Vec<u8> = pattern_vec(0u64, 1u64)
+        let p1: Vec<u8> = pattern_vec(177u64, 2u64)
+        let p2: Vec<u8> = pattern_vec(bs.to_u64() * 3u64 + 93u64, 3u64)
+        let _ = w.add_stream(p0.view_of())
+        let _ = w.add_stream(p1.view_of())
+        let _ = w.add_stream(p2.view_of())
+        let _ = w.add_nil_stream()
+        let raw: Vec<u8> = w.finish()
+
+        let msf: MsfView = MsfView.open(raw.view_of())?
+        assert msf.block_size() == bs
+        assert msf.num_streams() == 4u32
+        assert !msf.is_nil_stream(0u32)
+        assert !msf.is_nil_stream(1u32)
+        assert !msf.is_nil_stream(2u32)
+        assert msf.is_nil_stream(3u32)
+
+        let s0: [u8] = msf.stream_slice_contiguous(0u32)?
+        assert s0.len() == 0u64
+        let s1: [u8] = msf.stream_slice_contiguous(1u32)?
+        assert eq_bytes(s1, p1.view_of())
+        let s2: [u8] = msf.stream_slice_contiguous(2u32)?
+        assert eq_bytes(s2, p2.view_of())
+
+        let r_nil: Result<Vec<u8>, PdbError> = try msf.read_stream(3u32)
+        assert r_nil is .Err(.StreamNil { stream_index: 3u32 })
+
+        si += 1u64
+    }
+}
+
+test "msf_fragmented_non_contiguous_streams_and_multi_block_directory" {
+    // Use 512-byte blocks with 160 streams so the Stream Directory itself spans > 2 blocks
+    // AND every multi-block stream and the directory are intentionally non-contiguous!
+    let w: MsfWriter = MsfWriter.new(512u32)?
+    let big_a: Vec<u8> = pattern_vec(2400u64, 11u64) // 5 blocks
+    let big_b: Vec<u8> = pattern_vec(1700u64, 22u64) // 4 blocks
+    let small_c: Vec<u8> = pattern_vec(77u64, 33u64)
+
+    let _ = w.add_stream(big_a.view_of())
+    let _ = w.add_nil_stream()
+    let _ = w.add_stream(big_b.view_of())
+    let _ = w.add_stream(small_c.view_of())
+
+    let k: u32 = 4u32
+    while k < 220u32 {
+        if (k & 3u32) == 0u32 {
+            let _ = w.add_nil_stream()
+        } else if (k & 3u32) == 1u32 {
+            let _ = w.add_stream("")
+        } else {
+            let p: Vec<u8> = pattern_vec(64u64, k.to_u64())
+            let _ = w.add_stream(p.view_of())
+        }
+        k += 1u32
+    }
+
+    let raw: Vec<u8> = w.finish_fragmented()
+    let msf: MsfView = MsfView.open(raw.view_of())?
+    assert msf.block_size() == 512u32
+    assert msf.num_streams() == 220u32
+    // Stream Directory is > 1024 bytes (220 streams + blocks => 3 non-contiguous 512B blocks!)
+    assert msf.superblock().num_directory_bytes > 1024u32
+
+    // Multi-block fragmented streams return .None on contiguous fast path
+    let c0: Option<[u8]> = msf.stream_contiguous(0u32)?
+    assert c0 is .None
+    let c2: Option<[u8]> = msf.stream_contiguous(2u32)?
+    assert c2 is .None
+    // Single-block stream is always contiguous!
+    let c3: Option<[u8]> = msf.stream_contiguous(3u32)?
+    assert c3 is .Some(_)
+
+    // Full reassembly via read_stream and zero-alloc read_stream_into
+    let got_a: Vec<u8> = msf.read_stream(0u32)?
+    assert eq_bytes(got_a.view_of(), big_a.view_of())
+
+    let dst_b: [u8; 2048] = [0u8; 2048]
+    let n_b: u64 = msf.read_stream_into(2u32, mut dst_b[0u64..2048u64])?
+    assert n_b == big_b.len()
+    assert eq_bytes(dst_b[0u64..n_b], big_b.view_of())
+
+    // Check high stream index residing in the 3rd directory block
+    let expected_158: Vec<u8> = pattern_vec(64u64, 158u64)
+    let got_158: Vec<u8> = msf.read_stream(158u32)?
+    assert eq_bytes(got_158.view_of(), expected_158.view_of())
+}
+
+test "msf_rejects_invalid_magic_block_size_bounds_and_truncation" {
+    // 1. Too short
+    let r_short: Result<MsfView, PdbError> = try MsfView.open("MSF")
+    assert r_short is .Err(.TruncatedFile { .. })
+
+    // 2. Wrong magic
+    let bad_magic: Vec<u8> = Vec.filled<u8>(4096u64, 0x41u8)
+    let r_magic: Result<MsfView, PdbError> = try MsfView.open(bad_magic.view_of())
+    assert r_magic is .Err(.InvalidMagic)
+
+    // Build a valid baseline file to mutate for targeted errors
+    let w: MsfWriter = MsfWriter.new_4096()
+    let _ = w.add_stream("hello-msf")
+    let valid: Vec<u8> = w.finish()
+
+    // 3. Invalid block_size (e.g., 256, 300, 8192)
+    let mut_bs: Vec<u8> = Vec.with_capacity<u8>(valid.len())
+    let i: u64 = 0u64
+    while i < valid.len() {
+        mut_bs.push(valid[i])
+        i += 1u64
+    }
+    mut_bs[32u64] = 0x00u8
+    mut_bs[33u64] = 0x01u8 // 256
+    mut_bs[34u64] = 0x00u8
+    mut_bs[35u64] = 0x00u8
+    let r_bs: Result<MsfView, PdbError> = try MsfView.open(mut_bs.view_of())
+    assert r_bs is .Err(.InvalidBlockSize { found: 256u32 })
+
+    // 4. Truncated below num_blocks * block_size
+    let r_trunc: Result<MsfView, PdbError> = try MsfView.open(valid[0u64..valid.len() - 10u64])
+    assert r_trunc is .Err(.TruncatedFile { .. })
+
+    // 5. Block map address == 0 (SuperBlock)
+    let mut_bm: Vec<u8> = Vec.with_capacity<u8>(valid.len())
+    let j: u64 = 0u64
+    while j < valid.len() {
+        mut_bm.push(valid[j])
+        j += 1u64
+    }
+    mut_bm[52u64] = 0u8
+    mut_bm[53u64] = 0u8
+    mut_bm[54u64] = 0u8
+    mut_bm[55u64] = 0u8
+    let r_bm0: Result<MsfView, PdbError> = try MsfView.open(mut_bm.view_of())
+    assert r_bm0 is .Err(.BlockOutOfBounds { block: 0u32, .. })
+
+    // 6. Stream out of range & BufferTooSmall
+    let msf: MsfView = MsfView.open(valid.view_of())?
+    let r_oor: Result<Vec<u8>, PdbError> = try msf.read_stream(99u32)
+    assert r_oor is .Err(.StreamNotFound { stream_index: 99u32 })
+
+    let tiny: [u8; 4] = [0u8; 4]
+    let r_small: Result<u64, PdbError> = try msf.read_stream_into(0u32, mut tiny[0u64..4u64])
+    assert r_small is .Err(.BufferTooSmall { needed: 9u64, available: 4u64 })
+}
+
+// ---------------------------------------------------------------------------
+// 2. Stream 1 PDB Info & Named Streams Tests
+// ---------------------------------------------------------------------------
+
+test "pdb_info_guid_age_version_and_named_streams" {
+    let guid: [u8; 16] = [
+        0x78u8, 0x56u8, 0x34u8, 0x12u8, // d1 LE -> 0x12345678
+        0xBCu8, 0x9Au8, // d2 LE -> 0x9ABC
+        0xF0u8, 0xDEu8, // d3 LE -> 0xDEF0
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+    ]
+    let ib: PdbInfoBuilder = PdbInfoBuilder.new(0x65A0_1234u32, 7u32, guid)
+    ib.add_named_stream("/names", 8u32)
+    ib.add_named_stream("/LinkInfo", 9u32)
+    ib.add_named_stream("/src/headerblock", 10u32)
+    let raw: Vec<u8> = ib.build()
+
+    let info: PdbInfo = PdbInfo.parse(raw.view_of())?
+    assert info.version == PDB_VERSION_VC70
+    assert info.signature == 0x65A0_1234u32
+    assert info.age == 7u32
+    assert info.named_stream_count == 3u32
+
+    let rfc: [u8; 16] = info.guid_rfc4122()
+    assert rfc[0u64] == 0x12u8
+    assert rfc[1u64] == 0x34u8
+    assert rfc[2u64] == 0x56u8
+    assert rfc[3u64] == 0x78u8
+    assert rfc[4u64] == 0x9Au8
+    assert rfc[5u64] == 0xBCu8
+    assert rfc[6u64] == 0xDEu8
+    assert rfc[7u64] == 0xF0u8
+    assert rfc[8u64] == 0x11u8
+    assert rfc[15u64] == 0x88u8
+
+    let fields: (u32, u16, u16, [u8; 8]) = info.guid_fields()
+    assert fields.0 == 0x1234_5678u32
+    assert fields.1 == 0x9ABCu16
+    assert fields.2 == 0xDEF0u16
+
+    assert info.find_named_stream("/names")? == .Some(8u32)
+    assert info.find_named_stream("/LinkInfo")? == .Some(9u32)
+    assert info.find_named_stream("/src/headerblock")? == .Some(10u32)
+    assert info.find_named_stream("/missing")? == .None
+
+    let it: NamedStreamIter = info.named_streams()
+    let seen: u32 = 0u32
+    loop {
+        match it.next()? {
+            .Some(_) => seen += 1u32,
+            .None => break,
+        }
+    }
+    assert seen == 3u32
+}
+
+test "pdb_info_empty_named_streams_and_rejections" {
+    let guid: [u8; 16] = [1u8; 16]
+    let ib: PdbInfoBuilder = PdbInfoBuilder.new(42u32, 3u32, guid)
+    let raw: Vec<u8> = ib.build()
+    let info: PdbInfo = PdbInfo.parse(raw.view_of())?
+    assert info.named_stream_count == 0u32
+    assert info.find_named_stream("/names")? == .None
+
+    let short: [u8; 16] = [0u8; 16]
+    let r_bad: Result<PdbInfo, PdbError> = try PdbInfo.parse(short[0u64..16u64])
+    assert r_bad is .Err(.InvalidPdbInfoHeader)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Stream 3 DBI + ModuleIter + SectionContributionIter + ExtraStreams Tests
+// ---------------------------------------------------------------------------
+
+test "dbi_header_modules_alignment_and_section_contributions" {
+    let db: DbiBuilder = DbiBuilder.new(3u32, 0x8664u16, 5u16, 6u16, 7u16)
+    // Exercise all 4 name-length alignment remainders mod 4
+    let names: [str; 4] = ["a.obj", "ab.obj", "abc.obj", "abcd.obj"]
+    let objs: [str; 4] = ["x.lib", "xy.lib", "xyz.lib", "wxyz.lib"]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let sc: SectionContribution = SectionContribution {
+            section: 1u16,
+            offset: (i * 0x1000u64).to_u32(),
+            size: 0x400u32 + (i * 64u64).to_u32(),
+            characteristics: 0x6000_0020u32,
+            module_index: i.to_u16(),
+            data_crc: 0xAABB_0000u32 + i.to_u32(),
+            reloc_crc: 0xCCDD_0000u32 + i.to_u32(),
+        }
+        db.add_module(
+            sc,
+            (10u64 + i).to_u16(),
+            256u32,
+            0u32,
+            128u32,
+            2u16,
+            names[i],
+            objs[i],
+        )
+        db.add_section_contribution(sc)
+        i += 1u64
+    }
+    let raw: Vec<u8> = db.build()
+    let dbi: DbiStream = DbiStream.parse(raw.view_of())?
+    assert dbi.header.version_signature == DBI_SIGNATURE_NEW
+    assert dbi.header.version_header == DBI_VERSION_V70
+    assert dbi.header.age == 3u32
+    assert dbi.header.sym_record_stream == 5u16
+    assert dbi.header.global_symbol_stream == 6u16
+    assert dbi.header.public_symbol_stream == 7u16
+    assert dbi.header.machine_type() == .Amd64
+
+    let mit: ModuleIter = dbi.modules()
+    let count: u64 = 0u64
+    loop {
+        match mit.next()? {
+            .Some(m) => {
+                assert eq_bytes(m.module_name, names[count])
+                assert eq_bytes(m.object_file_name, objs[count])
+                assert m.module_stream == (10u64 + count).to_u16()
+                assert m.sym_byte_size == 256u32
+                assert m.c13_byte_size == 128u32
+                assert m.section.offset == (count * 0x1000u64).to_u32()
+                count += 1u64
+            },
+            .None => break,
+        }
+    }
+    assert count == 4u64
+
+    let scit: SectionContributionIter = dbi.section_contributions()?
+    let sc_count: u64 = 0u64
+    loop {
+        match scit.next()? {
+            .Some(sc) => {
+                assert sc.module_index == sc_count.to_u16()
+                assert sc.size == 0x400u32 + (sc_count * 64u64).to_u32()
+                sc_count += 1u64
+            },
+            .None => break,
+        }
+    }
+    assert sc_count == 4u64
+}
+
+test "dbi_machine_types_extra_streams_and_rejections" {
+    assert MachineType.from_u16(0x014Cu16) == .X86
+    assert MachineType.from_u16(0x8664u16) == .Amd64
+    assert MachineType.from_u16(0xAA64u16) == .Arm64
+    assert MachineType.from_u16(0x5064u16) == .RiscV64
+    assert MachineType.from_u16(0x1234u16) == .Other { raw: 0x1234u16 }
+    assert MachineType.Amd64.to_u16() == 0x8664u16
+
+    // Ancient DBI header (signature != 0xFFFFFFFF) rejected
+    let bad: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let r_old: Result<DbiStream, PdbError> = try DbiStream.parse(bad.view_of())
+    assert r_old is .Err(.UnsupportedDbiVersion { signature: 0u32, .. })
+
+    // Truncated DBI rejected
+    let r_trunc: Result<DbiStream, PdbError> = try DbiStream.parse(bad[0u64..32u64])
+    assert r_trunc is .Err(.InvalidDbiHeader)
+
+    // DbiExtraStreams partial short-read fills missing entries with NIL_STREAM_INDEX (0xFFFF)
+    let hdr_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    hdr_bytes.push_u32_le(DBI_SIGNATURE_NEW)
+    hdr_bytes.push_u32_le(DBI_VERSION_V70)
+    hdr_bytes.push_u32_le(1u32)
+    hdr_bytes.push_u16_le(NIL_STREAM_INDEX)
+    hdr_bytes.push_u16_le(0u16)
+    hdr_bytes.push_u16_le(NIL_STREAM_INDEX)
+    hdr_bytes.push_u16_le(0u16)
+    hdr_bytes.push_u16_le(5u16)
+    hdr_bytes.push_u16_le(0u16)
+    hdr_bytes.push_u32_le(0u32) // mod_info
+    hdr_bytes.push_u32_le(0u32) // sc
+    hdr_bytes.push_u32_le(0u32) // sm
+    hdr_bytes.push_u32_le(0u32) // fi
+    hdr_bytes.push_u32_le(0u32) // tsm
+    hdr_bytes.push_u32_le(0u32) // mfc
+    hdr_bytes.push_u32_le(12u32) // dbg_header_size = 6 u16 entries
+    hdr_bytes.push_u32_le(0u32) // ec
+    hdr_bytes.push_u16_le(0u16)
+    hdr_bytes.push_u16_le(0x8664u16)
+    hdr_bytes.push_u32_le(0u32)
+    // 6 extra stream u16 entries: fpo=none, exc=11, fixup=none, omap_to=12, omap_from=13, sec_hdr=14
+    hdr_bytes.push_u16_le(NIL_STREAM_INDEX)
+    hdr_bytes.push_u16_le(11u16)
+    hdr_bytes.push_u16_le(NIL_STREAM_INDEX)
+    hdr_bytes.push_u16_le(12u16)
+    hdr_bytes.push_u16_le(13u16)
+    hdr_bytes.push_u16_le(14u16)
+    let raw_dbi: Vec<u8> = hdr_bytes.into_vec()
+    let dbi: DbiStream = DbiStream.parse(raw_dbi.view_of())?
+    let ex: DbiExtraStreams = dbi.extra_streams()?
+    assert ex.fpo == NIL_STREAM_INDEX
+    assert ex.exception == 11u16
+    assert ex.omap_to_src == 12u16
+    assert ex.omap_from_src == 13u16
+    assert ex.section_headers == 14u16
+    assert ex.framedata == NIL_STREAM_INDEX
+}
+
+// ---------------------------------------------------------------------------
+// 4. CodeView Numeric Leaves & Padding Tests
+// ---------------------------------------------------------------------------
+
+test "codeview_all_numeric_leaves_and_padding" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_numeric_value(mut buf, .U16 { value: 0u16 })
+    push_numeric_value(mut buf, .U16 { value: 0x7FFFu16 })
+    push_numeric_value(mut buf, .I8 { value: -42i8 })
+    push_numeric_value(mut buf, .I16 { value: -12345i16 })
+    push_numeric_value(mut buf, .U16 { value: 0xBEEFu16 })
+    push_numeric_value(mut buf, .I32 { value: -1000000i32 })
+    push_numeric_value(mut buf, .U32 { value: 0xDEAD_BEEFu32 })
+    push_numeric_value(mut buf, .I64 { value: -9000000000000i64 })
+    push_numeric_value(mut buf, .U64 { value: 0x0123_4567_89AB_CDEFu64 })
+    let v: Vec<u8> = buf.into_vec()
+    let s: [u8] = v.view_of()
+
+    let p: u64 = 0u64
+    let r0: (NumericValue, u64) = parse_numeric_leaf(s, p)?
+    assert r0.0 == .U16 { value: 0u16 }
+    p = r0.1
+    let r1: (NumericValue, u64) = parse_numeric_leaf(s, p)?
+    assert r1.0 == .U16 { value: 0x7FFFu16 }
+    p = r1.1
+    let r2: (NumericValue, u64) = parse_numeric_leaf(s, p)?
+    assert r2.0 == .I8 { value: -42i8 }
+    p = r2.1
+    let r3: (NumericValue, u64) = parse_numeric_leaf(s, p)?
+    assert r3.0 == .I16 { value: -12345i16 }
+    p = r3.1
+    let r4: (NumericValue, u64) = parse_numeric_leaf(s, p)?
+    assert r4.0 == .U16 { value: 0xBEEFu16 }
+    p = r4.1
+    let r5: (NumericValue, u64) = parse_numeric_leaf(s, p)?
+    assert r5.0 == .I32 { value: -1000000i32 }
+    p = r5.1
+    let r6: (NumericValue, u64) = parse_numeric_leaf(s, p)?
+    assert r6.0 == .U32 { value: 0xDEAD_BEEFu32 }
+    p = r6.1
+    let r7: (NumericValue, u64) = parse_numeric_leaf(s, p)?
+    assert r7.0 == .I64 { value: -9000000000000i64 }
+    p = r7.1
+    let r8: (NumericValue, u64) = parse_numeric_leaf(s, p)?
+    assert r8.0 == .U64 { value: 0x0123_4567_89AB_CDEFu64 }
+    assert r8.1 == s.len()
+
+    // CodeView padding bytes 0xF1..0xF4
+    let pad_buf: [u8; 10] = [
+        0xF4u8, 0xF3u8, 0xF2u8, 0xF1u8,
+        0xF3u8, 0xF2u8, 0xF1u8,
+        0xF2u8, 0xF1u8,
+        0xF1u8,
+    ]
+    assert skip_cv_padding(pad_buf[0u64..10u64], 0u64)? == 10u64
+
+    // Invalid numeric prefix rejected
+    let bad_leaf: [u8; 4] = [0x99u8, 0x80u8, 0u8, 0u8]
+    let r_bad: Result<(NumericValue, u64), PdbError> = try parse_numeric_leaf(bad_leaf[0u64..4u64], 0u64)
+    assert r_bad is .Err(.InvalidNumericLeaf { prefix: 0x8099u16 })
+}
+
+// ---------------------------------------------------------------------------
+// 5. Stream 2 TPI & Stream 4 IPI CodeView Type Records Tests
+// ---------------------------------------------------------------------------
+
+test "tpi_all_record_kinds_fieldlist_arglist_methodlist_and_ipi" {
+    let tb: TpiBuilder = TpiBuilder.new()
+
+    // 0x1000: LF_MODIFIER (const int)
+    let ti_const_i32: u32 = tb.add_modifier(T_INT4, 0x0001u16)
+    assert ti_const_i32 == 0x1000u32
+
+    // 0x1001: LF_POINTER (64-bit ptr to const int, size 8)
+    let ptr64_attr: u32 = 0x0000_000Cu32 | (8u32 << 13u32)
+    let ti_ptr: u32 = tb.add_pointer(ti_const_i32, ptr64_attr, .None)
+
+    // 0x1002: LF_ARGLIST ([T_INT4, ti_ptr, T_UINT8])
+    let args_arr: [u32; 3] = [T_INT4, ti_ptr, T_UINT8]
+    let ti_args: u32 = tb.add_arglist(args_arr[0u64..3u64])
+
+    // 0x1003: LF_PROCEDURE (void (*)(int, const int*, u64))
+    let ti_proc: u32 = tb.add_procedure(T_VOID, 0u8, 0u8, 3u16, ti_args)
+
+    // 0x1004: LF_BITFIELD (uint4, 5 bits at position 3)
+    let ti_bf: u32 = tb.add_bitfield(T_UINT4, 5u8, 3u8)
+
+    // 0x1005: LF_ARRAY (u8[40960] -> tests LF_ULONG/LF_USHORT numeric leaf!)
+    let ti_arr: u32 = tb.add_array(T_UCHAR, T_UINT4, 40960u64)
+    assert ti_arr == 0x1005u32
+
+    // 0x1006: LF_FIELDLIST for enum (with negative and large NumericValues)
+    let fl_enum: FieldListBuilder = FieldListBuilder.new()
+    fl_enum.add_enumerate(3u16, .I16 { value: -1i16 }, "STATUS_ERR")
+    fl_enum.add_enumerate(3u16, .U16 { value: 0u16 }, "STATUS_OK")
+    fl_enum.add_enumerate(3u16, .U32 { value: 0x0001_0000u32 }, "STATUS_BIG")
+    let fl_enum_bytes: Vec<u8> = fl_enum.finish()
+    let ti_enum_fl: u32 = tb.add_fieldlist(fl_enum_bytes.view_of())
+
+    // 0x1007: LF_ENUM
+    let ti_enum: u32 = tb.add_enum(3u16, 0u16, T_INT4, ti_enum_fl, "StatusCode", .None)
+
+    // 0x1008: LF_FIELDLIST for struct (member, static member, base class, nested, onemethod)
+    let fl_st: FieldListBuilder = FieldListBuilder.new()
+    fl_st.add_base_class(3u16, T_INT4, 0u64)
+    fl_st.add_member(3u16, T_INT4, 0u64, "x")
+    fl_st.add_member(3u16, ti_ptr, 8u64, "ptr_val")
+    fl_st.add_member(3u16, ti_bf, 16u64, "flags")
+    fl_st.add_static_member(3u16, T_UINT8, "s_counter")
+    fl_st.add_nested_type(ti_enum, "InnerStatus")
+    fl_st.add_one_method(0x0013u16, ti_proc, .Some(16u32), "Execute") // CV_MTintro (4<<2)|3 = 0x13
+    let fl_st_bytes: Vec<u8> = fl_st.finish()
+    let ti_st_fl: u32 = tb.add_fieldlist(fl_st_bytes.view_of())
+
+    // 0x1009: LF_STRUCTURE (with unique_name)
+    let ti_struct: u32 = tb.add_record_class(
+        .Struct,
+        7u16,
+        0x0200u16,
+        ti_st_fl,
+        0u32,
+        0u32,
+        70000u64, // LF_ULONG size
+        "EngineContext",
+        .Some(".?AUEngineContext@@"),
+    )
+
+    // 0x100A: LF_CLASS
+    let ti_class: u32 = tb.add_record_class(
+        .Class,
+        1u16,
+        0u16,
+        ti_st_fl,
+        0u32,
+        0u32,
+        32u64,
+        "Widget",
+        .None,
+    )
+
+    // 0x100B: LF_UNION
+    let ti_union: u32 = tb.add_union(2u16, 0u16, ti_st_fl, 16u64, "VariantBox", .None)
+
+    // 0x100C: LF_MFUNCTION
+    let ti_mfn: u32 = tb.add_mfunction(T_INT4, ti_class, ti_ptr, 0u8, 0u8, 2u16, ti_args, 0u32)
+
+    // 0x100D: LF_METHODLIST
+    let mlist: [MethodListEntry; 2] = [
+        MethodListEntry { attributes: 3u16, method_type: ti_mfn, vtable_offset: .None },
+        MethodListEntry { attributes: 0x0013u16, method_type: ti_mfn, vtable_offset: .Some(24u32) },
+    ]
+    let ti_mlist: u32 = tb.add_methodlist(mlist[0u64..2u64])
+
+    // 0x100E: LF_POINTER to data member (containing_class present)
+    let memptr_attr: u32 = 0x0000_000Cu32 | (2u32 << 5u32) | (8u32 << 13u32)
+    let ti_memptr: u32 = tb.add_pointer(T_INT4, memptr_attr, .Some(ti_class))
+
+    // 0x100F & 0x1010: IPI records LF_STRING_ID and LF_FUNC_ID
+    let ti_strid: u32 = tb.add_string_id(0u32, "engine::run")
+    let ti_funcid: u32 = tb.add_func_id(ti_strid, ti_proc, "dispatch")
+    assert ti_struct == 0x1009u32
+    assert ti_union == 0x100Bu32
+    assert ti_mlist == 0x100Du32
+    assert ti_memptr == 0x100Eu32
+    assert ti_funcid == 0x1010u32
+
+    let raw: Vec<u8> = tb.build()
+    let tpi: TpiStream = TpiStream.parse(raw.view_of())?
+    assert tpi.header.version == TPI_VERSION_V80
+    assert tpi.header.header_size == 56u32
+    assert tpi.header.type_index_begin == 0x1000u32
+    assert tpi.len() == 17u32
+
+    let it: TypeIter = tpi.iter()
+    let decoded: u32 = 0u32
+    let field_total: u32 = 0u32
+    let arg_total: u32 = 0u32
+    let method_total: u32 = 0u32
+
+    loop {
+        match it.next()? {
+            .Some(rec) => {
+                assert rec.index == 0x1000u32 + decoded
+                let td: TypeData = rec.parse()?
+                match td {
+                    .Modifier { underlying_type, flags } => {
+                        assert underlying_type == T_INT4
+                        assert flags == 1u16
+                    },
+                    .Pointer { underlying_type, attributes, containing_class } => {
+                        assert ptr_attr_size(attributes) == 8u8
+                        if ptr_attr_is_member(attributes) {
+                            assert containing_class == .Some(ti_class)
+                            assert underlying_type == T_INT4
+                        } else {
+                            assert containing_class == .None
+                            assert underlying_type == ti_const_i32
+                        }
+                    },
+                    .ArgList { count, args_bytes } => {
+                        assert count == 3u32
+                        let ait: ArgListIter = ArgListIter.new(args_bytes)
+                        loop {
+                            match ait.next() {
+                                .Some(_) => arg_total += 1u32,
+                                .None => break,
+                            }
+                        }
+                    },
+                    .Procedure { return_type, parameter_count, argument_list, .. } => {
+                        assert return_type == .Some(T_VOID)
+                        assert parameter_count == 3u16
+                        assert argument_list == ti_args
+                    },
+                    .Bitfield { underlying_type, length, position } => {
+                        assert underlying_type == T_UINT4
+                        assert length == 5u8
+                        assert position == 3u8
+                    },
+                    .Array { element_type, byte_size, dims_bytes, .. } => {
+                        assert element_type == T_UCHAR
+                        assert byte_size == 40960u64
+                        let dit: ArrayDimIter = ArrayDimIter.new(dims_bytes)
+                        assert dit.next()? == .Some(40960u64)
+                        assert dit.next()? == .None
+                    },
+                    .FieldList { bytes } => {
+                        let fit: FieldIter = FieldIter.new(bytes)
+                        loop {
+                            match fit.next()? {
+                                .Some(fe) => {
+                                    field_total += 1u32
+                                    match fe {
+                                        .OneMethod { vtable_offset, name, .. } => {
+                                            assert vtable_offset == .Some(16u32)
+                                            assert eq_bytes(name, "Execute")
+                                        },
+                                        _ => {},
+                                    }
+                                },
+                                .None => break,
+                            }
+                        }
+                    },
+                    .Enumeration { count, name, .. } => {
+                        assert count == 3u16
+                        assert eq_bytes(name, "StatusCode")
+                    },
+                    .Class { kind, size, name, unique_name, .. } => {
+                        if kind == .Struct {
+                            assert size == 70000u64
+                            assert eq_bytes(name, "EngineContext")
+                            assert unique_name is .Some(_)
+                        } else {
+                            assert kind == .Class
+                            assert size == 32u64
+                            assert eq_bytes(name, "Widget")
+                            assert unique_name is .None
+                        }
+                    },
+                    .Union { size, name, .. } => {
+                        assert size == 16u64
+                        assert eq_bytes(name, "VariantBox")
+                    },
+                    .MemberFunction { class_type, argument_list, .. } => {
+                        assert class_type == ti_class
+                        assert argument_list == ti_args
+                    },
+                    .MethodList { bytes } => {
+                        let mlit: MethodListIter = MethodListIter.new(bytes)
+                        loop {
+                            match mlit.next()? {
+                                .Some(_) => method_total += 1u32,
+                                .None => break,
+                            }
+                        }
+                    },
+                    .StringId { name, .. } => assert eq_bytes(name, "engine::run"),
+                    .FuncId { scope, name, .. } => {
+                        assert scope == .Some(ti_strid)
+                        assert eq_bytes(name, "dispatch")
+                    },
+                    _ => assert false,
+                }
+                decoded += 1u32
+            },
+            .None => break,
+        }
+    }
+    assert decoded == 17u32
+    assert field_total == 10u32 // 3 enumerates + 7 struct fields
+    assert arg_total == 3u32
+    assert method_total == 2u32
+}
+
+test "tpi_rejects_bad_headers_and_short_records" {
+    let bad_hdr: Vec<u8> = Vec.filled<u8>(56u64, 0u8)
+    let r1: Result<TpiStream, PdbError> = try TpiStream.parse(bad_hdr.view_of())
+    assert r1 is .Err(.InvalidTpiHeader)
+
+    // Short type record length (< 2)
+    let bad_rec: [u8; 4] = [0x01u8, 0x00u8, 0x01u8, 0x10u8]
+    let it: TypeIter = TypeIter.new(bad_rec[0u64..4u64], 0x1000u32)
+    let r2: Result<Option<TypeRecord>, PdbError> = try it.next()
+    assert r2 is .Err(.InvalidTypeRecord { offset: 0u64, len: 1u16 })
+}
+
+// ---------------------------------------------------------------------------
+// 6. CodeView Symbol Records Tests
+// ---------------------------------------------------------------------------
+
+test "symbol_iter_all_kinds_skip_align_and_seek" {
+    let sb: SymbolBuilder = SymbolBuilder.new()
+    let off_obj: u32 = sb.add_objname(0x1122_3344u32, "build\\main.obj")
+    let _ = sb.add_compile3(
+        1u8, // C++
+        0x0224u16,
+        0x00D0u16, // X64
+        19u16, 38u16, 33130u16, 0u16,
+        19u16, 38u16, 33130u16, 0u16,
+        "Microsoft (R) Optimizing Compiler",
+    )
+    let off_pub: u32 = sb.add_public(CVPSF_CODE | CVPSF_FUNCTION, 0x1040u32, 1u16, "?run@App@@QEAAXXZ")
+    let _ = sb.add_data(true, T_INT4, 0x2000u32, 2u16, "g_state")
+    let _ = sb.add_data(false, T_UINT8, 0x2008u32, 2u16, "s_cache")
+    let _ = sb.add_proc(
+        .Global, 0u32, 0u32, 0u32, 0x80u32, 4u32, 0x78u32, 0x1003u32, 0x1040u32, 1u16, 0x01u8, "App::run",
+    )
+    let _ = sb.add_scope_end()
+    let _ = sb.add_proc(
+        .LocalId, 0u32, 0u32, 0u32, 0x30u32, 2u32, 0x2Cu32, 0x1010u32, 0x10C0u32, 1u16, 0u8, "helper_fn",
+    )
+    let _ = sb.add_scope_end()
+    let _ = sb.add_udt(0x1009u32, "EngineContext")
+    let _ = sb.add_constant(T_INT4, .I32 { value: -99999i32 }, "MAX_RETRIES")
+
+    // Manually append an S_ALIGN padding record and an Unknown record to verify skipping & Unknown
+    let base: Vec<u8> = sb.build()
+    let raw_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_b.push_bytes(base.view_of())
+    // S_ALIGN (len=2, kind=0x0402) — must be skipped!
+    raw_b.push_u16_le(2u16)
+    raw_b.push_u16_le(S_ALIGN)
+    // Unknown symbol kind 0x1199 (len=6, body=4 bytes)
+    raw_b.push_u16_le(6u16)
+    raw_b.push_u16_le(0x1199u16)
+    raw_b.push_u32_le(0xCAFE_BABEu32)
+    let raw: Vec<u8> = raw_b.into_vec()
+
+    let it: SymbolIter = SymbolIter.new(raw.view_of())
+    let count: u32 = 0u32
+    let seen_unknown: bool = false
+    let seen_compile3: bool = false
+    let seen_proc_id: bool = false
+    let seen_const: bool = false
+
+    loop {
+        match it.next()? {
+            .Some(rec) => {
+                let sd: SymbolData = rec.parse()?
+                match sd {
+                    .ObjName { signature, name } => {
+                        assert signature == 0x1122_3344u32
+                        assert eq_bytes(name, "build\\main.obj")
+                    },
+                    .Compile3 { language, cpu_type, fe_major, version_string, .. } => {
+                        assert language == 1u8
+                        assert cpu_type == 0x00D0u16
+                        assert fe_major == 19u16
+                        assert eq_bytes(version_string, "Microsoft (R) Optimizing Compiler")
+                        seen_compile3 = true
+                    },
+                    .Public { flags, offset, section, name } => {
+                        assert (flags & CVPSF_FUNCTION) != 0u32
+                        assert offset == 0x1040u32
+                        assert section == 1u16
+                        assert eq_bytes(name, "?run@App@@QEAAXXZ")
+                    },
+                    .Data { global, offset, .. } => {
+                        if global {
+                            assert offset == 0x2000u32
+                        } else {
+                            assert offset == 0x2008u32
+                        }
+                    },
+                    .Procedure { global, is_id, code_len, .. } => {
+                        if is_id {
+                            assert !global
+                            assert code_len == 0x30u32
+                            seen_proc_id = true
+                        } else {
+                            assert global
+                            assert code_len == 0x80u32
+                        }
+                    },
+                    .UserDefinedType { type_index, name } => {
+                        assert type_index == 0x1009u32
+                        assert eq_bytes(name, "EngineContext")
+                    },
+                    .Constant { value, name, .. } => {
+                        assert value == .I32 { value: -99999i32 }
+                        assert eq_bytes(name, "MAX_RETRIES")
+                        seen_const = true
+                    },
+                    .ScopeEnd => {},
+                    .Unknown { kind, body } => {
+                        assert kind == 0x1199u16
+                        assert body.len() == 4u64
+                        seen_unknown = true
+                    },
+                    _ => assert false,
+                }
+                count += 1u32
+            },
+            .None => break,
+        }
+    }
+    assert count == 12u32 // 11 built + 1 unknown (S_ALIGN skipped)
+    assert seen_compile3
+    assert seen_proc_id
+    assert seen_const
+    assert seen_unknown
+
+    // Test SymbolIter.seek directly to `off_pub`
+    let sit: SymbolIter = SymbolIter.new(raw.view_of())
+    sit.seek(off_pub)
+    let jumped: Option<SymbolRecord> = sit.next()?
+    assert jumped is .Some(_)
+    if jumped is .Some(jrec) {
+        assert jrec.byte_offset == off_pub
+        assert jrec.kind == S_PUB32
+    }
+    assert off_obj == 0u32
+}
+
+test "symbol_iter_rejects_short_and_truncated_records" {
+    let short_rec: [u8; 4] = [0x01u8, 0x00u8, 0x0Eu8, 0x11u8]
+    let it1: SymbolIter = SymbolIter.new(short_rec[0u64..4u64])
+    let r1: Result<Option<SymbolRecord>, PdbError> = try it1.next()
+    assert r1 is .Err(.InvalidSymbolRecord { offset: 0u64, len: 1u16 })
+
+    let trunc_rec: [u8; 4] = [0x20u8, 0x00u8, 0x0Eu8, 0x11u8]
+    let it2: SymbolIter = SymbolIter.new(trunc_rec[0u64..4u64])
+    let r2: Result<Option<SymbolRecord>, PdbError> = try it2.next()
+    assert r2 is .Err(.InvalidSymbolRecord { offset: 0u64, len: 32u16 })
+}
+
+// ---------------------------------------------------------------------------
+// 7. Full End-to-End PDB Round-Trip (`MsfWriter` -> `PdbView`)
+// ---------------------------------------------------------------------------
+
+test "full_pdb_end_to_end_writer_to_pdbview_roundtrip" {
+    let guid: [u8; 16] = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+        0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0x10u8,
+    ]
+    let ib: PdbInfoBuilder = PdbInfoBuilder.new(0x6600_1000u32, 4u32, guid)
+    ib.add_named_stream("/names", 6u32)
+    let stream1: Vec<u8> = ib.build()
+
+    let tb: TpiBuilder = TpiBuilder.new()
+    let ti_m: u32 = tb.add_modifier(T_INT4, 1u16)
+    let ti_p: u32 = tb.add_pointer(ti_m, 0x0000_000Cu32 | (8u32 << 13u32), .None)
+    let fl: FieldListBuilder = FieldListBuilder.new()
+    fl.add_member(3u16, T_INT4, 0u64, "id")
+    fl.add_member(3u16, ti_p, 8u64, "ref")
+    let fl_bytes: Vec<u8> = fl.finish()
+    let ti_fl: u32 = tb.add_fieldlist(fl_bytes.view_of())
+    let ti_st: u32 = tb.add_record_class(.Struct, 2u16, 0u16, ti_fl, 0u32, 0u32, 16u64, "Packet", .None)
+    let stream2: Vec<u8> = tb.build()
+
+    let db: DbiBuilder = DbiBuilder.new(4u32, 0x8664u16, 5u16, NIL_STREAM_INDEX, NIL_STREAM_INDEX)
+    db.add_module(
+        SectionContribution {
+            section: 1u16, offset: 0u32, size: 512u32, characteristics: 0x6000_0020u32,
+            module_index: 0u16, data_crc: 1u32, reloc_crc: 2u32,
+        },
+        NIL_STREAM_INDEX, 0u32, 0u32, 0u32, 1u16, "net\\packet.obj", "net\\packet.obj",
+    )
+    let stream3: Vec<u8> = db.build()
+
+    let ipi_b: TpiBuilder = TpiBuilder.new()
+    let _ = ipi_b.add_string_id(0u32, "net::decode")
+    let stream4: Vec<u8> = ipi_b.build()
+
+    let sb: SymbolBuilder = SymbolBuilder.new()
+    let _ = sb.add_public(CVPSF_CODE | CVPSF_FUNCTION, 0x100u32, 1u16, "net_decode")
+    let _ = sb.add_udt(ti_st, "Packet")
+    let stream5: Vec<u8> = sb.build()
+
+    let w: MsfWriter = MsfWriter.new_4096()
+    w.set_stream(STREAM_OLD_DIRECTORY, "")
+    w.set_stream(STREAM_PDB_INFO, stream1.view_of())
+    w.set_stream(STREAM_TPI, stream2.view_of())
+    w.set_stream(STREAM_DBI, stream3.view_of())
+    w.set_stream(STREAM_IPI, stream4.view_of())
+    w.set_stream(5u32, stream5.view_of())
+    w.set_stream(6u32, "hello-names-stream")
+    let pdb_bytes: Vec<u8> = w.finish()
+
+    let pdb: PdbView = PdbView.open(pdb_bytes.view_of())?
+    let info: PdbInfo = pdb.pdb_info()?
+    assert info.age == 4u32
+    assert info.signature == 0x6600_1000u32
+    let names_raw: Vec<u8> = pdb.read_named_stream("/names")?
+    assert eq_bytes(names_raw.view_of(), "hello-names-stream")
+
+    let dbi: DbiStream = pdb.dbi()?
+    assert dbi.header.machine_type() == .Amd64
+    let mit: ModuleIter = dbi.modules()
+    let m0: Option<ModuleInfo> = mit.next()?
+    assert m0 is .Some(_)
+    if m0 is .Some(mod0) {
+        assert eq_bytes(mod0.module_name, "net\\packet.obj")
+    }
+    assert mit.next()? is .None
+
+    let tpi: TpiStream = pdb.tpi()?
+    assert tpi.len() == 4u32
+    let ipi: TpiStream = pdb.ipi()?
+    assert ipi.len() == 1u32
+
+    let sym_it: SymbolIter = pdb.global_symbols()?
+    let sym_cnt: u32 = 0u32
+    loop {
+        match sym_it.next()? {
+            .Some(sr) => {
+                let _ = sr.parse()?
+                sym_cnt += 1u32
+            },
+            .None => break,
+        }
+    }
+    assert sym_cnt == 2u32
+}
+
+// ---------------------------------------------------------------------------
+// 8. Additional Targeted Unit Tests (35+ Total Coverage)
+// ---------------------------------------------------------------------------
+
+test "msf_stream_chunks_coalesces_adjacent_blocks" {
+    let w: MsfWriter = MsfWriter.new(512u32)?
+    let payload: Vec<u8> = pattern_vec(1800u64, 99u64) // 4 contiguous blocks
+    let _ = w.add_stream(payload.view_of())
+    let raw: Vec<u8> = w.finish()
+
+    let msf: MsfView = MsfView.open(raw.view_of())?
+    let it: StreamBlockIter = msf.stream_chunks(0u32)?
+    let chunks: u32 = 0u32
+    let total: u64 = 0u64
+    loop {
+        match it.next(msf)? {
+            .Some(c) => {
+                chunks += 1u32
+                total += c.len()
+            },
+            .None => break,
+        }
+    }
+    // Contiguous 4-block stream coalesces into a single zero-copy slice!
+    assert chunks == 1u32
+    assert total == 1800u64
+}
+
+test "msf_stream_chunks_fragmented_yields_exact_order" {
+    let w: MsfWriter = MsfWriter.new(512u32)?
+    let payload: Vec<u8> = pattern_vec(1800u64, 77u64) // 4 reversed blocks
+    let _ = w.add_stream(payload.view_of())
+    let raw: Vec<u8> = w.finish_fragmented()
+
+    let msf: MsfView = MsfView.open(raw.view_of())?
+    let it: StreamBlockIter = msf.stream_chunks(0u32)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunks: u32 = 0u32
+    loop {
+        match it.next(msf)? {
+            .Some(c) => {
+                chunks += 1u32
+                out.push_bytes(c)
+            },
+            .None => break,
+        }
+    }
+    assert chunks == 4u32
+    let assembled: Vec<u8> = out.into_vec()
+    assert eq_bytes(assembled.view_of(), payload.view_of())
+}
+
+test "msf_rejects_bad_directory_length_and_fpm_block_zero" {
+    let w: MsfWriter = MsfWriter.new_4096()
+    let _ = w.add_stream("abc")
+    let valid: Vec<u8> = w.finish()
+
+    // Non-multiple-of-4 directory_bytes
+    let bad_dir: Vec<u8> = Vec.with_capacity<u8>(valid.len())
+    let i: u64 = 0u64
+    while i < valid.len() {
+        bad_dir.push(valid[i])
+        i += 1u64
+    }
+    bad_dir[44u64] = 5u8
+    bad_dir[45u64] = 0u8
+    bad_dir[46u64] = 0u8
+    bad_dir[47u64] = 0u8
+    let r1: Result<MsfView, PdbError> = try MsfView.open(bad_dir.view_of())
+    assert r1 is .Err(.InvalidDirectory { .. })
+
+    // free_block_map_block == 0 rejected
+    let bad_fpm: Vec<u8> = Vec.with_capacity<u8>(valid.len())
+    let j: u64 = 0u64
+    while j < valid.len() {
+        bad_fpm.push(valid[j])
+        j += 1u64
+    }
+    bad_fpm[36u64] = 0u8
+    bad_fpm[37u64] = 0u8
+    bad_fpm[38u64] = 0u8
+    bad_fpm[39u64] = 0u8
+    let r2: Result<MsfView, PdbError> = try MsfView.open(bad_fpm.view_of())
+    assert r2 is .Err(.InvalidSuperBlock { reason: 2u32 })
+}
+
+test "msf_writer_rejects_invalid_block_size" {
+    let r1: Result<MsfWriter, PdbError> = try MsfWriter.new(0u32)
+    assert r1 is .Err(.InvalidBlockSize { found: 0u32 })
+    let r2: Result<MsfWriter, PdbError> = try MsfWriter.new(300u32)
+    assert r2 is .Err(.InvalidBlockSize { found: 300u32 })
+    let r3: Result<MsfWriter, PdbError> = try MsfWriter.new(8192u32)
+    assert r3 is .Err(.InvalidBlockSize { found: 8192u32 })
+}
+
+test "msf_set_nil_stream_and_replace_stream" {
+    let w: MsfWriter = MsfWriter.new(512u32)?
+    w.set_stream(0u32, "first")
+    w.set_nil_stream(2u32)
+    w.set_stream(0u32, "replaced-payload")
+    let raw: Vec<u8> = w.finish()
+
+    let msf: MsfView = MsfView.open(raw.view_of())?
+    assert msf.num_streams() == 3u32
+    assert eq_bytes(msf.stream_slice_contiguous(0u32)?, "replaced-payload")
+    assert msf.stream_slice_contiguous(1u32)?.len() == 0u64
+    assert msf.is_nil_stream(2u32)
+    let r_contig_nil: Result<Option<[u8]>, PdbError> = try msf.stream_contiguous(2u32)
+    assert r_contig_nil is .Err(.StreamNil { stream_index: 2u32 })
+}
+
+test "pdb_info_minimal_28_byte_header_and_corrupt_named_table" {
+    // Exactly 28 bytes (no named streams section)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(PDB_VERSION_VC70)
+    b.push_u32_le(0x1111_2222u32)
+    b.push_u32_le(5u32)
+    let g: [u8; 16] = [0xAAu8; 16]
+    b.push_bytes(g[0u64..16u64])
+    let min_v: Vec<u8> = b.into_vec()
+    let info: PdbInfo = PdbInfo.parse(min_v.view_of())?
+    assert info.age == 5u32
+    assert info.named_stream_count == 0u32
+
+    // Truncated named streams size field
+    let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad.push_bytes(min_v.view_of())
+    bad.push_u32_le(500u32) // claims 500 bytes of strings, none present
+    let bad_v: Vec<u8> = bad.into_vec()
+    let r_bad: Result<PdbInfo, PdbError> = try PdbInfo.parse(bad_v.view_of())
+    assert r_bad is .Err(.InvalidNamedStreamTable)
+}
+
+test "dbi_section_contributions_v2_stride_32_bytes" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    // 64-byte DBI header with section_contribution_size = 4 + 2 * 32 = 68
+    out.push_u32_le(DBI_SIGNATURE_NEW)
+    out.push_u32_le(DBI_VERSION_V70)
+    out.push_u32_le(2u32)
+    out.push_u16_le(NIL_STREAM_INDEX)
+    out.push_u16_le(0u16)
+    out.push_u16_le(NIL_STREAM_INDEX)
+    out.push_u16_le(0u16)
+    out.push_u16_le(5u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32) // mod_info_size
+    out.push_u32_le(68u32) // section_contribution_size
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u16_le(0x0003u16) // incremental + stripped
+    out.push_u16_le(0xAA64u16) // Arm64
+    out.push_u32_le(0u32)
+
+    // V2 section contributions substream
+    out.push_u32_le(DBI_SC_VERSION_2)
+    let k: u32 = 0u32
+    while k < 2u32 {
+        out.push_u16_le(1u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(k * 0x200u32)
+        out.push_u32_le(0x100u32 + k)
+        out.push_u32_le(0x6000_0020u32)
+        out.push_u16_le(k.to_u16())
+        out.push_u16_le(0u16)
+        out.push_u32_le(0x10u32)
+        out.push_u32_le(0x20u32)
+        out.push_u32_le(k + 1u32) // isect_coff (extra 4 bytes in V2)
+        k += 1u32
+    }
+    let raw: Vec<u8> = out.into_vec()
+    let dbi: DbiStream = DbiStream.parse(raw.view_of())?
+    assert dbi.header.machine_type() == .Arm64
+    assert dbi.header.is_incremental()
+    assert dbi.header.is_stripped()
+
+    let it: SectionContributionIter = dbi.section_contributions()?
+    let s0: Option<SectionContribution> = it.next()?
+    assert s0 is .Some(_)
+    if s0 is .Some(v0) {
+        assert v0.offset == 0u32
+        assert v0.size == 0x100u32
+    }
+    let s1: Option<SectionContribution> = it.next()?
+    assert s1 is .Some(_)
+    if s1 is .Some(v1) {
+        assert v1.offset == 0x200u32
+        assert v1.size == 0x101u32
+    }
+    assert it.next()? is .None
+}
+
+test "dbi_rejects_truncated_modinfo_and_odd_dbg_header" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(DBI_SIGNATURE_NEW)
+    b.push_u32_le(DBI_VERSION_V70)
+    b.push_u32_le(1u32)
+    b.push_u16_le(NIL_STREAM_INDEX)
+    b.push_u16_le(0u16)
+    b.push_u16_le(NIL_STREAM_INDEX)
+    b.push_u16_le(0u16)
+    b.push_u16_le(5u16)
+    b.push_u16_le(0u16)
+    b.push_u32_le(20u32) // mod_info_size = 20 (< 64)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(3u32) // odd dbg_header_size!
+    b.push_u32_le(0u32)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0x8664u16)
+    b.push_u32_le(0u32)
+    let pad: [u8; 23] = [0u8; 23]
+    b.push_bytes(pad[0u64..23u64])
+    let raw: Vec<u8> = b.into_vec()
+
+    let dbi: DbiStream = DbiStream.parse(raw.view_of())?
+    let mit: ModuleIter = dbi.modules()
+    let rm: Result<Option<ModuleInfo>, PdbError> = try mit.next()
+    assert rm is .Err(.InvalidModInfo { offset: 0u64 })
+    let rx: Result<DbiExtraStreams, PdbError> = try dbi.extra_streams()
+    assert rx is .Err(.InvalidDbiHeader)
+}
+
+test "tpi_empty_stream_allowed_as_empty_shell" {
+    let empty: [u8; 0] = []
+    let tpi: TpiStream = TpiStream.parse(empty[0u64..0u64])?
+    assert tpi.len() == 0u32
+    let it: TypeIter = tpi.iter()
+    assert it.next()? is .None
+}
+
+test "tpi_lf_structure19_and_lf_interface_parsing" {
+    // Exact LF_STRUCTURE19 test vector from willglynn/pdb (kind 0x1609)
+    let s19_raw: [u8; 42] = [
+        9u8, 22u8, 0u8, 2u8, 0u8, 0u8, 22u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 2u8, 0u8, 6u8, 0u8, 72u8, 95u8, 115u8, 105u8, 122u8, 101u8, 0u8,
+        46u8, 63u8, 65u8, 85u8, 72u8, 95u8, 115u8, 105u8, 122u8, 101u8, 64u8, 64u8, 0u8,
+    ]
+    let rec: TypeRecord = TypeRecord {
+        index: 0x1050u32,
+        kind: LF_STRUCTURE19,
+        raw: s19_raw[0u64..42u64],
+    }
+    let td: TypeData = rec.parse()?
+    match td {
+        .Class { kind, count, properties, fields, size, name, unique_name, .. } => {
+            assert kind == .Struct
+            assert count == 2u16
+            assert properties == 512u16
+            assert fields == .Some(0x1016u32)
+            assert size == 6u64
+            assert eq_bytes(name, "H_size")
+            assert unique_name is .Some(_)
+            if unique_name is .Some(un) {
+                assert eq_bytes(un, ".?AUH_size@@")
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "tpi_multidim_array_and_strided_array" {
+    // 2D LF_ARRAY: float[4][4] -> dimensions [16, 64], NUL, 0xF1 pad
+    let arr_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    arr_b.push_u16_le(LF_ARRAY)
+    arr_b.push_u32_le(T_REAL32)
+    arr_b.push_u32_le(T_UINT4)
+    push_numeric_u64(mut arr_b, 16u64)
+    push_numeric_u64(mut arr_b, 64u64)
+    arr_b.push_byte(0u8)
+    arr_b.push_byte(LF_PAD1)
+    let arr_v: Vec<u8> = arr_b.into_vec()
+    let rec: TypeRecord = TypeRecord { index: 0x1000u32, kind: LF_ARRAY, raw: arr_v.view_of() }
+    let td: TypeData = rec.parse()?
+    match td {
+        .Array { element_type, stride, byte_size, dims_bytes, .. } => {
+            assert element_type == T_REAL32
+            assert stride is .None
+            assert byte_size == 16u64
+            let dit: ArrayDimIter = ArrayDimIter.new(dims_bytes)
+            assert dit.next()? == .Some(16u64)
+            assert dit.next()? == .Some(64u64)
+            assert dit.next()? is .None
+        },
+        _ => assert false,
+    }
+
+    // LF_STRIDED_ARRAY with stride=12
+    let sa_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    sa_b.push_u16_le(LF_STRIDED_ARRAY)
+    sa_b.push_u32_le(T_INT4)
+    sa_b.push_u32_le(T_UINT4)
+    sa_b.push_u32_le(12u32)
+    push_numeric_u64(mut sa_b, 120u64)
+    sa_b.push_byte(0u8)
+    sa_b.push_byte(LF_PAD1)
+    let sa_v: Vec<u8> = sa_b.into_vec()
+    let srec: TypeRecord = TypeRecord { index: 0x1001u32, kind: LF_STRIDED_ARRAY, raw: sa_v.view_of() }
+    let std2: TypeData = srec.parse()?
+    match std2 {
+        .Array { stride, byte_size, .. } => {
+            assert stride == .Some(12u32)
+            assert byte_size == 120u64
+        },
+        _ => assert false,
+    }
+}
+
+test "tpi_fieldlist_virtual_base_vfunctab_method_and_continuation" {
+    let fl: std.bytes.Bytes = std.bytes.Bytes.new()
+    // LF_VBCLASS (0x1401)
+    fl.push_u16_le(LF_VBCLASS)
+    fl.push_u16_le(3u16)
+    fl.push_u32_le(0x1001u32)
+    fl.push_u32_le(0x1002u32)
+    push_numeric_u64(mut fl, 8u64)
+    push_numeric_u64(mut fl, 16u64)
+    push_cv_pad4(mut fl)
+    // LF_IVBCLASS (0x1402)
+    fl.push_u16_le(LF_IVBCLASS)
+    fl.push_u16_le(3u16)
+    fl.push_u32_le(0x1003u32)
+    fl.push_u32_le(0x1002u32)
+    push_numeric_u64(mut fl, 0u64)
+    push_numeric_u64(mut fl, 24u64)
+    push_cv_pad4(mut fl)
+    // LF_VFUNCTAB (0x1409)
+    fl.push_u16_le(LF_VFUNCTAB)
+    fl.push_u16_le(0u16)
+    fl.push_u32_le(0x1004u32)
+    // LF_METHOD (0x150F)
+    fl.push_u16_le(LF_METHOD)
+    fl.push_u16_le(2u16)
+    fl.push_u32_le(0x1005u32)
+    fl.push_bytes("draw")
+    fl.push_byte(0u8)
+    push_cv_pad4(mut fl)
+    // LF_INDEX (0x1404) continuation
+    fl.push_u16_le(LF_INDEX)
+    fl.push_u16_le(0u16)
+    fl.push_u32_le(0x1099u32)
+
+    let v: Vec<u8> = fl.into_vec()
+    let fit: FieldIter = FieldIter.new(v.view_of())
+
+    let e0: Option<FieldEntry> = fit.next()?
+    assert e0 is .Some(.VirtualBaseClass { direct: true, base_pointer_offset: 8u64, virtual_base_offset: 16u64, .. })
+    let e1: Option<FieldEntry> = fit.next()?
+    assert e1 is .Some(.VirtualBaseClass { direct: false, virtual_base_offset: 24u64, .. })
+    let e2: Option<FieldEntry> = fit.next()?
+    assert e2 is .Some(.VFuncTab { table_type: 0x1004u32 })
+    let e3: Option<FieldEntry> = fit.next()?
+    assert e3 is .Some(.OverloadedMethod { count: 2u16, method_list: 0x1005u32, .. })
+    let e4: Option<FieldEntry> = fit.next()?
+    assert e4 is .Some(.Continuation { next_field_list: 0x1099u32 })
+    assert fit.next()? is .None
+}
+
+test "tpi_unknown_leaf_passthrough_and_bitfield_helpers" {
+    let unk: [u8; 6] = [0x99u8, 0x15u8, 1u8, 2u8, 3u8, 4u8]
+    let rec: TypeRecord = TypeRecord { index: 0x1000u32, kind: 0x1599u16, raw: unk[0u64..6u64] }
+    let td: TypeData = rec.parse()?
+    assert td is .Unknown { kind: 0x1599u16, .. }
+
+    // Pointer attribute helpers (Near32 fallback size 4, Ptr64 fallback size 8)
+    assert ptr_attr_size(0x0000_000Au32) == 4u8
+    assert ptr_attr_size(0x0000_000Cu32) == 8u8
+    assert ptr_attr_size(0x0000_000Cu32 | (8u32 << 13u32)) == 8u8
+    assert type_props_is_forward_ref(0x0080u16)
+    assert !type_props_is_forward_ref(0x0000u16)
+    assert field_attr_access(0x0003u16) == 3u8
+    assert field_attr_is_intro_virtual(0x0010u16) // CV_MTintro = 4 << 2
+    assert field_attr_is_intro_virtual(0x0018u16) // CV_MTpureintro = 6 << 2
+    assert !field_attr_is_intro_virtual(0x0004u16) // CV_MTvirtual = 1 << 2
+}
+
+test "tpi_invalid_padding_rejected" {
+    // 0xF4 claims 4 bytes of padding but only 2 bytes exist
+    let bad: [u8; 2] = [0xF4u8, 0xF3u8]
+    let r: Result<u64, PdbError> = try skip_cv_padding(bad[0u64..2u64], 0u64)
+    assert r is .Err(.InvalidPadding { byte: 0xF4u8 })
+}
+
+test "symbol_local_thread_procref_dataref_and_scope_ends" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // S_LOCAL (0x113E): type_index=5057, flags=1, name="this\0" + 1 pad = 14 bytes
+    b.push_u16_le(14u16)
+    b.push_u16_le(S_LOCAL)
+    b.push_u32_le(5057u32)
+    b.push_u16_le(1u16)
+    b.push_bytes("this")
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+
+    // S_GTHREAD32 (0x1113): kind(2) + ti(4) + off(4) + sec(2) + "tls_id\0"(7) + pad(1) = 20B
+    b.push_u16_le(20u16)
+    b.push_u16_le(S_GTHREAD32)
+    b.push_u32_le(T_UINT4)
+    b.push_u32_le(0x20u32)
+    b.push_u16_le(3u16)
+    b.push_bytes("tls_id")
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+
+    // S_LTHREAD32 (0x1112): 20B
+    b.push_u16_le(20u16)
+    b.push_u16_le(S_LTHREAD32)
+    b.push_u32_le(T_INT4)
+    b.push_u32_le(0x24u32)
+    b.push_u16_le(3u16)
+    b.push_bytes("tls_lc")
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+
+    // S_PROCREF (0x1125): 20B
+    b.push_u16_le(20u16)
+    b.push_u16_le(S_PROCREF)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0x40u32)
+    b.push_u16_le(1u16)
+    b.push_bytes("fn_ref")
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+
+    // S_DATAREF (0x1126): 20B
+    b.push_u16_le(20u16)
+    b.push_u16_le(S_DATAREF)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0x80u32)
+    b.push_u16_le(2u16)
+    b.push_bytes("dt_ref")
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+
+    // S_INLINESITE_END (0x114E) & S_PROC_ID_END (0x114F)
+    b.push_u16_le(2u16)
+    b.push_u16_le(S_INLINESITE_END)
+    b.push_u16_le(2u16)
+    b.push_u16_le(S_PROC_ID_END)
+
+    let raw: Vec<u8> = b.into_vec()
+    let it: SymbolIter = SymbolIter.new(raw.view_of())
+
+    let s0: SymbolData = (it.next()? ?? fail PdbError.InvalidInput).parse()?
+    assert s0 is .Local { type_index: 5057u32, flags: 1u16, .. }
+
+    let s1: SymbolData = (it.next()? ?? fail PdbError.InvalidInput).parse()?
+    assert s1 is .ThreadStorage { global: true, offset: 0x20u32, section: 3u16, .. }
+
+    let s2: SymbolData = (it.next()? ?? fail PdbError.InvalidInput).parse()?
+    assert s2 is .ThreadStorage { global: false, offset: 0x24u32, section: 3u16, .. }
+
+    let s3: SymbolData = (it.next()? ?? fail PdbError.InvalidInput).parse()?
+    assert s3 is .ProcRef { global: true, sym_offset: 0x40u32, module: 1u16, .. }
+
+    let s4: SymbolData = (it.next()? ?? fail PdbError.InvalidInput).parse()?
+    assert s4 is .DataRef { sym_offset: 0x80u32, module: 2u16, .. }
+
+    let s5: SymbolData = (it.next()? ?? fail PdbError.InvalidInput).parse()?
+    assert s5 is .InlineSiteEnd
+
+    let s6: SymbolData = (it.next()? ?? fail PdbError.InvalidInput).parse()?
+    assert s6 is .ProcIdEnd
+
+    assert it.next()? is .None
+}
+
+test "symbol_compile3_exact_msvc_vector" {
+    // Exact S_COMPILE3 vector from willglynn/pdb (kind 0x113c)
+    let raw: [u8; 58] = [
+        60u8, 17u8, 1u8, 36u8, 2u8, 0u8, 7u8, 0u8, 19u8, 0u8, 13u8, 0u8, 6u8, 102u8, 0u8, 0u8,
+        19u8, 0u8, 13u8, 0u8, 6u8, 102u8, 0u8, 0u8,
+        77u8, 105u8, 99u8, 114u8, 111u8, 115u8, 111u8, 102u8, 116u8, 32u8, 40u8, 82u8, 41u8,
+        32u8, 79u8, 112u8, 116u8, 105u8, 109u8, 105u8, 122u8, 105u8, 110u8, 103u8, 32u8,
+        67u8, 111u8, 109u8, 112u8, 105u8, 108u8, 101u8, 114u8, 0u8,
+    ]
+    let rec: SymbolRecord = SymbolRecord { byte_offset: 0u32, kind: S_COMPILE3, raw: raw[0u64..58u64] }
+    let sd: SymbolData = rec.parse()?
+    match sd {
+        .Compile3 {
+            language, flags, cpu_type, fe_major, fe_minor, fe_build, fe_qfe,
+            be_major, be_minor, be_build, be_qfe, version_string,
+        } => {
+            assert language == 1u8
+            assert flags == 0x0224u16
+            assert cpu_type == 7u16
+            assert fe_major == 19u16
+            assert fe_minor == 13u16
+            assert fe_build == 26118u16
+            assert fe_qfe == 0u16
+            assert be_major == 19u16
+            assert be_minor == 13u16
+            assert be_build == 26118u16
+            assert be_qfe == 0u16
+            assert eq_bytes(version_string, "Microsoft (R) Optimizing Compiler")
+        },
+        _ => assert false,
+    }
+}
+
+test "symbol_unterminated_string_rejected" {
+    let raw: [u8; 14] = [
+        0x0Eu8, 0x11u8, // S_PUB32
+        0x03u8, 0u8, 0u8, 0u8, // flags
+        0x10u8, 0u8, 0u8, 0u8, // offset
+        0x01u8, 0u8, // section
+        0x41u8, 0x42u8, // "AB" without NUL!
+    ]
+    let rec: SymbolRecord = SymbolRecord { byte_offset: 0u32, kind: S_PUB32, raw: raw[0u64..14u64] }
+    let r: Result<SymbolData, PdbError> = try rec.parse()
+    assert r is .Err(.UnterminatedString { offset: 10u64 })
+}
+
+test "pdb_view_named_stream_not_found_and_fragmented_error" {
+    let w: MsfWriter = MsfWriter.new(512u32)?
+    let guid: [u8; 16] = [0u8; 16]
+    let ib: PdbInfoBuilder = PdbInfoBuilder.new(1u32, 1u32, guid)
+    let s1: Vec<u8> = ib.build()
+    let big: Vec<u8> = pattern_vec(1500u64, 5u64)
+    w.set_stream(0u32, "")
+    w.set_stream(1u32, s1.view_of())
+    w.set_stream(2u32, big.view_of())
+    let raw: Vec<u8> = w.finish_fragmented()
+
+    let pdb: PdbView = PdbView.open(raw.view_of())?
+    let r_miss: Result<Vec<u8>, PdbError> = try pdb.read_named_stream("/does_not_exist")
+    assert r_miss is .Err(.StreamNameNotFound)
+
+    let r_frag: Result<TpiStream, PdbError> = try pdb.tpi()
+    assert r_frag is .Err(.StreamNotContiguous { stream_index: 2u32 })
+
+    // Reassemble fragmented stream via read_stream
+    let got: Vec<u8> = pdb.read_stream(2u32)?
+    assert eq_bytes(got.view_of(), big.view_of())
+}
+
+test "tpi_ipi_func_id_and_mfunc_id" {
+    let tb: TpiBuilder = TpiBuilder.new()
+    let sid: u32 = tb.add_string_id(0u32, "app::core")
+    let fid: u32 = tb.add_func_id(sid, 0x1010u32, "init")
+    assert fid == 0x1001u32
+
+    // Also test LF_MFUNC_ID manually
+    let raw_mf: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_mf.push_u16_le(LF_MFUNC_ID)
+    raw_mf.push_u32_le(0x1009u32)
+    raw_mf.push_u32_le(0x100Cu32)
+    raw_mf.push_bytes("update")
+    raw_mf.push_byte(0u8)
+    let mf_v: Vec<u8> = raw_mf.into_vec()
+    let rec: TypeRecord = TypeRecord { index: 0x1002u32, kind: LF_MFUNC_ID, raw: mf_v.view_of() }
+    let td: TypeData = rec.parse()?
+    match td {
+        .MemberFuncId { parent, function_type, name } => {
+            assert parent == 0x1009u32
+            assert function_type == 0x100Cu32
+            assert eq_bytes(name, "update")
+        },
+        _ => assert false,
+    }
+}
+
+test "numeric_u64_rejects_signed_prefixes_and_truncated_leaves" {
+    let bad_signed: [u8; 4] = [0x01u8, 0x80u8, 0xFFu8, 0xFFu8] // LF_SHORT
+    let r1: Result<(u64, u64), PdbError> = try parse_numeric_u64(bad_signed[0u64..4u64], 0u64)
+    assert r1 is .Err(.InvalidNumericLeaf { prefix: LF_SHORT })
+
+    let trunc_u64: [u8; 6] = [0x0Au8, 0x80u8, 1u8, 2u8, 3u8, 4u8] // LF_UQUADWORD truncated
+    let r2: Result<(u64, u64), PdbError> = try parse_numeric_u64(trunc_u64[0u64..6u64], 0u64)
+    assert r2 is .Err(.TruncatedFile { .. })
+}
+
+test "msf_large_file_skips_periodic_fpm_blocks" {
+    // With block_size = 512, periodic FPM blocks occur at 513 and 514 (512 + 1, 512 + 2).
+    // Allocate a ~270 KiB stream (~540 blocks) so it crosses blocks 513 and 514 cleanly!
+    let w: MsfWriter = MsfWriter.new(512u32)?
+    let big_len: u64 = 525u64 * 512u64 + 123u64
+    let big: Vec<u8> = pattern_vec(big_len, 41u64)
+    let _ = w.add_stream(big.view_of())
+    let raw: Vec<u8> = w.finish()
+
+    let msf: MsfView = MsfView.open(raw.view_of())?
+    assert msf.num_blocks() > 528u32
+    // Stream spans across the FPM gap at blocks 513..514 so it has 2 coalesced chunks!
+    let cit: StreamBlockIter = msf.stream_chunks(0u32)?
+    let chunk_count: u32 = 0u32
+    let total_bytes: u64 = 0u64
+    loop {
+        match cit.next(msf)? {
+            .Some(c) => {
+                chunk_count += 1u32
+                total_bytes += c.len()
+            },
+            .None => break,
+        }
+    }
+    assert chunk_count == 2u32
+    assert total_bytes == big_len
+
+    let got: Vec<u8> = msf.read_stream(0u32)?
+    assert eq_bytes(got.view_of(), big.view_of())
+}
+
+test "dbi_empty_modules_and_empty_section_contributions" {
+    let db: DbiBuilder = DbiBuilder.new(1u32, 0x014Cu16, 5u16, NIL_STREAM_INDEX, NIL_STREAM_INDEX)
+    let raw: Vec<u8> = db.build()
+    let dbi: DbiStream = DbiStream.parse(raw.view_of())?
+    assert dbi.header.machine_type() == .X86
+    let mit: ModuleIter = dbi.modules()
+    assert mit.next()? is .None
+    let scit: SectionContributionIter = dbi.section_contributions()?
+    assert scit.next()? is .None
+}
+
+test "symbol_skip_multiple_s_skip_and_s_align_records" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // S_SKIP (0x0007) with 6 bytes payload
+    b.push_u16_le(6u16)
+    b.push_u16_le(S_SKIP)
+    b.push_u32_le(0u32)
+    // S_ALIGN (0x0402) with 2 bytes
+    b.push_u16_le(2u16)
+    b.push_u16_le(S_ALIGN)
+    // S_END (0x0006)
+    b.push_u16_le(2u16)
+    b.push_u16_le(S_END)
+    let raw: Vec<u8> = b.into_vec()
+
+    let it: SymbolIter = SymbolIter.new(raw.view_of())
+    let r: Option<SymbolRecord> = it.next()?
+    assert r is .Some(_)
+    if r is .Some(sr) {
+        assert sr.kind == S_END
+        assert sr.byte_offset == 12u32
+        assert sr.parse()? is .ScopeEnd
+    }
+    assert it.next()? is .None
+}
+
+test "tpi_header_rejects_oversized_and_inverted_indices" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(TPI_VERSION_V80)
+    b.push_u32_le(2048u32) // header_size > 1024
+    b.push_u32_le(0x1000u32)
+    b.push_u32_le(0x1000u32)
+    b.push_u32_le(0u32)
+    let zeros: [u8; 36] = [0u8; 36]
+    b.push_bytes(zeros[0u64..36u64])
+    let v1: Vec<u8> = b.into_vec()
+    assert (try TpiStream.parse(v1.view_of())) is .Err(.InvalidTpiHeader)
+
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    b2.push_u32_le(TPI_VERSION_V80)
+    b2.push_u32_le(56u32)
+    b2.push_u32_le(0x1005u32) // begin > end
+    b2.push_u32_le(0x1001u32)
+    b2.push_u32_le(0u32)
+    b2.push_bytes(zeros[0u64..36u64])
+    let v2: Vec<u8> = b2.into_vec()
+    assert (try TpiStream.parse(v2.view_of())) is .Err(.InvalidTpiHeader)
+}
+
+test "pdb_view_global_symbols_missing_stream_index" {
+    let db: DbiBuilder = DbiBuilder.new(1u32, 0x8664u16, NIL_STREAM_INDEX, NIL_STREAM_INDEX, NIL_STREAM_INDEX)
+    let s3: Vec<u8> = db.build()
+    let w: MsfWriter = MsfWriter.new_4096()
+    w.set_stream(0u32, "")
+    w.set_stream(1u32, "")
+    w.set_stream(2u32, "")
+    w.set_stream(3u32, s3.view_of())
+    let raw: Vec<u8> = w.finish()
+
+    let pdb: PdbView = PdbView.open(raw.view_of())?
+    let r: Result<SymbolIter, PdbError> = try pdb.global_symbols()
+    assert r is .Err(.StreamNotFound { stream_index: 0xFFFFu32 })
+}
+
+test "numeric_value_to_u64_bits_signed_and_unsigned" {
+    assert NumericValue.U16 { value: 123u16 }.to_u64_bits() == 123u64
+    assert NumericValue.I8 { value: -1i8 }.to_u64_bits() == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert NumericValue.I16 { value: -1i16 }.to_u64_bits() == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert NumericValue.I32 { value: -1i32 }.to_u64_bits() == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert NumericValue.U32 { value: 0x8000_0001u32 }.to_u64_bits() == 0x0000_0000_8000_0001u64
+    assert NumericValue.I64 { value: -2i64 }.to_u64_bits() == 0xFFFF_FFFF_FFFF_FFFEu64
+    assert NumericValue.U64 { value: 0xFEDC_BA98_7654_3210u64 }.to_u64_bits() == 0xFEDC_BA98_7654_3210u64
+}
+
+test "read_cstr_at_empty_and_unterminated" {
+    let ok: [u8; 1] = [0u8]
+    let r0: ([u8], u64) = read_cstr_at(ok[0u64..1u64], 0u64)?
+    assert r0.0.len() == 0u64
+    assert r0.1 == 1u64
+
+    let bad: [u8; 3] = [65u8, 66u8, 67u8]
+    assert (try read_cstr_at(bad[0u64..3u64], 0u64)) is .Err(.UnterminatedString { offset: 0u64 })
+    assert (try read_cstr_at(bad[0u64..3u64], 3u64)) is .Err(.UnterminatedString { offset: 3u64 })
+}

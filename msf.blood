@@ -1,0 +1,587 @@
+/// Microsoft MSF v7.00 (Multi-Stream File) SuperBlock, 2-level indirect Stream Directory,
+/// zero-copy borrowed view (`MsfView`), and block-chunk stream iteration.
+///
+/// Supports `block_size` in `{512, 1024, 2048, 4096}`, multi-block (even non-contiguous)
+/// Stream Directories, nil streams (`0xFFFFFFFF`), empty streams (`0`), O(1) zero-copy fast
+/// path for contiguous streams, and zero-allocation `read_stream_into` / `StreamBlockIter`
+/// for arbitrary fragmented streams.
+namespace pdb_debug
+
+/// Byte length of the MSF v7.00 magic signature (`32` bytes).
+pub const MSF7_MAGIC_LEN: u64 = 32u64
+
+/// Fixed byte length of the MSF v7.00 SuperBlock fields prior to the block-map address list (`52` bytes).
+pub const MSF7_SUPERBLOCK_FIXED_LEN: u64 = 52u64
+
+/// Minimum bytes required to inspect a SuperBlock including the first `block_map_addr` (`56` bytes).
+pub const MSF7_SUPERBLOCK_MIN_LEN: u64 = 56u64
+
+/// Sentinel stream byte size in the MSF Stream Directory indicating a nil (absent) stream.
+pub const NIL_STREAM_SIZE: u32 = 0xFFFF_FFFFu32
+
+/// Sentinel 16-bit stream index (`0xFFFF`) used in DBI / PDB records to indicate no stream.
+pub const NIL_STREAM_INDEX: u16 = 0xFFFFu16
+
+/// Fixed MSF stream index `0`: Old MSF Directory (usually empty in modern PDBs).
+pub const STREAM_OLD_DIRECTORY: u32 = 0u32
+
+/// Fixed MSF stream index `1`: PDB Info Stream (GUID, age, signature, named streams).
+pub const STREAM_PDB_INFO: u32 = 1u32
+
+/// Fixed MSF stream index `2`: TPI (Type Program Information) Stream.
+pub const STREAM_TPI: u32 = 2u32
+
+/// Fixed MSF stream index `3`: DBI (Debug Information) Stream.
+pub const STREAM_DBI: u32 = 3u32
+
+/// Fixed MSF stream index `4`: IPI (ID Program Information) Stream.
+pub const STREAM_IPI: u32 = 4u32
+
+/// Canonical 32-byte MSF v7.00 SuperBlock magic: `"Microsoft C/C++ MSF 7.00\r\n\x1A\x44\x53\0\0\0"`.
+pub const MSF7_MAGIC: [u8; 32] = [
+    0x4Du8, 0x69u8, 0x63u8, 0x72u8, 0x6Fu8, 0x73u8, 0x6Fu8, 0x66u8, // "Microsof"
+    0x74u8, 0x20u8, 0x43u8, 0x2Fu8, 0x43u8, 0x2Bu8, 0x2Bu8, 0x20u8, // "t C/C++ "
+    0x4Du8, 0x53u8, 0x46u8, 0x20u8, 0x37u8, 0x2Eu8, 0x30u8, 0x30u8, // "MSF 7.00"
+    0x0Du8, 0x0Au8, 0x1Au8, 0x44u8, 0x53u8, 0x00u8, 0x00u8, 0x00u8, // "\r\n\x1ADS\0\0\0"
+]
+
+priv const MAGIC_WORD0_LE: u64 = 0x666F_736F_7263_694Du64
+priv const MAGIC_WORD1_LE: u64 = 0x202B_2B43_2F43_2074u64
+priv const MAGIC_WORD2_LE: u64 = 0x3030_2E37_2046_534Du64
+priv const MAGIC_WORD3_LE: u64 = 0x0000_0053_441A_0A0Du64
+
+priv const NON_CONTIGUOUS_OFF: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Decoded MSF v7.00 SuperBlock (Block 0).
+@derive(Copy, Eq, Show)
+pub struct SuperBlock {
+    /// Block size in bytes (`512`, `1024`, `2048`, or `4096`).
+    pub block_size: u32
+    /// Base-2 logarithm of `block_size` (`9`, `10`, `11`, or `12`).
+    pub block_shift: u32
+    /// Active Free Block Map index (`1` or `2`).
+    pub free_block_map_block: u32
+    /// Total number of blocks in the MSF file.
+    pub num_blocks: u32
+    /// Exact byte length of the serialized Stream Directory.
+    pub num_directory_bytes: u32
+    /// Reserved / unknown field at offset 48 (normally `0`).
+    pub unknown: u32
+    /// First block index of the Stream Directory's Block Map list (offset 52).
+    pub block_map_addr: u32
+}
+
+/// Convert a valid MSF v7.00 `block_size` (`512`, `1024`, `2048`, `4096`) to its shift (`9..=12`).
+@inline(always)
+pub fn block_size_to_shift(block_size: u32) -> u32 fails { PdbError } {
+    if block_size == 4096u32 {
+        12u32
+    } else if block_size == 2048u32 {
+        11u32
+    } else if block_size == 1024u32 {
+        10u32
+    } else if block_size == 512u32 {
+        9u32
+    } else {
+        fail .InvalidBlockSize { found: block_size }
+    }
+}
+
+/// Compute the number of blocks of size `1 << block_shift` needed to store `byte_len` bytes.
+@inline(always)
+pub fn blocks_for_bytes(byte_len: u64, block_size: u64, block_shift: u64) -> u64 {
+    if byte_len == 0u64 {
+        0u64
+    } else {
+        (byte_len + block_size - 1u64) >> block_shift
+    }
+}
+
+/// Fast 4-word check for the 32-byte MSF v7.00 magic signature.
+@inline(always)
+pub fn has_msf7_magic(data: [u8]) -> bool {
+    if data.len() < MSF7_MAGIC_LEN {
+        return false
+    }
+    std.bytes.load_u64_le(data, 0u64) == MAGIC_WORD0_LE
+        && std.bytes.load_u64_le(data, 8u64) == MAGIC_WORD1_LE
+        && std.bytes.load_u64_le(data, 16u64) == MAGIC_WORD2_LE
+        && std.bytes.load_u64_le(data, 24u64) == MAGIC_WORD3_LE
+}
+
+/// Parse and validate the MSF v7.00 SuperBlock at offset 0 of `data`.
+///
+/// Performs zero heap allocations.
+pub fn parse_superblock(data: [u8]) -> SuperBlock fails { PdbError } {
+    if data.len() < MSF7_SUPERBLOCK_MIN_LEN {
+        if data.len() >= MSF7_MAGIC_LEN && !has_msf7_magic(data) {
+            fail .InvalidMagic
+        }
+        fail .TruncatedFile {
+            offset: 0u64,
+            needed: MSF7_SUPERBLOCK_MIN_LEN,
+            available: data.len(),
+        }
+    }
+    if !has_msf7_magic(data) {
+        fail .InvalidMagic
+    }
+
+    let block_size: u32 = std.bytes.load_u32_le(data, 32u64)
+    let block_shift: u32 = block_size_to_shift(block_size)?
+    let free_block_map_block: u32 = std.bytes.load_u32_le(data, 36u64)
+    let num_blocks: u32 = std.bytes.load_u32_le(data, 40u64)
+    let num_directory_bytes: u32 = std.bytes.load_u32_le(data, 44u64)
+    let unknown: u32 = std.bytes.load_u32_le(data, 48u64)
+    let block_map_addr: u32 = std.bytes.load_u32_le(data, 52u64)
+
+    let bs64: u64 = block_size.to_u64()
+    if data.len() < bs64 {
+        fail .TruncatedFile { offset: 0u64, needed: bs64, available: data.len() }
+    }
+    if num_blocks < 2u32 {
+        fail .InvalidSuperBlock { reason: 1u32 }
+    }
+    let total_bytes: u64 = num_blocks.to_u64() << block_shift.to_u64()
+    if total_bytes > data.len() {
+        fail .TruncatedFile { offset: 0u64, needed: total_bytes, available: data.len() }
+    }
+    if free_block_map_block == 0u32 || free_block_map_block >= num_blocks {
+        fail .InvalidSuperBlock { reason: 2u32 }
+    }
+    if num_directory_bytes < 4u32 || (num_directory_bytes & 3u32) != 0u32 {
+        fail .InvalidDirectory { offset: 0u64 }
+    }
+    if block_map_addr == 0u32 || block_map_addr >= num_blocks {
+        fail .BlockOutOfBounds { block: block_map_addr, num_blocks }
+    }
+
+    SuperBlock {
+        block_size,
+        block_shift,
+        free_block_map_block,
+        num_blocks,
+        num_directory_bytes,
+        unknown,
+        block_map_addr,
+    }
+}
+
+/// Metadata describing one stream's layout inside the MSF Stream Directory.
+@derive(Copy, Eq, Show)
+pub struct StreamLayout {
+    /// Stream index (`0..num_streams`).
+    pub stream_index: u32
+    /// Stream length in bytes (`NIL_STREAM_SIZE` if nil).
+    pub byte_len: u32
+    /// True if `byte_len == NIL_STREAM_SIZE` (absent stream).
+    pub is_nil: bool
+    /// Number of MSF blocks occupied by this stream (`0` for nil or empty streams).
+    pub num_blocks: u32
+    /// Word (`u32`) index inside the Stream Directory where this stream's block list begins.
+    pub block_list_word: u32
+}
+
+/// Zero-allocation, `@derive(Copy)` borrowed view over an MSF v7.00 container (`[u8]`).
+///
+/// Validates the SuperBlock, directory block-map indirection, directory block bounds,
+/// and stream table structure on `open()`. Both single-block and multi-block (even
+/// non-contiguous) Stream Directories are accessed in O(1) without heap allocation.
+@derive(Copy)
+pub struct MsfView {
+    priv data: [u8]
+    priv sb: SuperBlock
+    priv num_streams: u32
+    priv dir_word_count: u32
+    priv dir_contiguous_off: u64
+}
+
+/// Open and validate an MSF v7.00 container directly over a borrowed `[u8]` slice.
+///
+/// Performs zero heap allocations.
+pub fn MsfView.open(data: [u8]) -> MsfView fails { PdbError } {
+    let sb: SuperBlock = parse_superblock(data)?
+    let bs: u64 = sb.block_size.to_u64()
+    let bshift: u64 = sb.block_shift.to_u64()
+    let bmask: u64 = bs - 1u64
+
+    let dir_bytes: u64 = sb.num_directory_bytes.to_u64()
+    let dir_blocks: u64 = blocks_for_bytes(dir_bytes, bs, bshift)
+    let map_bytes: u64 = dir_blocks * 4u64
+    let map_blocks: u64 = blocks_for_bytes(map_bytes, bs, bshift)
+
+    // The block-map page list starts at offset 52 inside Block 0 (SuperBlock).
+    if MSF7_SUPERBLOCK_FIXED_LEN + map_blocks * 4u64 > bs {
+        fail .InvalidSuperBlock { reason: 3u32 }
+    }
+
+    // Validate all directory block-map blocks.
+    let mi: u64 = 0u64
+    while mi < map_blocks {
+        let mb: u32 = std.bytes.load_u32_le(data, MSF7_SUPERBLOCK_FIXED_LEN + mi * 4u64)
+        if mb == 0u32 || mb >= sb.num_blocks {
+            fail .BlockOutOfBounds { block: mb, num_blocks: sb.num_blocks }
+        }
+        mi += 1u64
+    }
+
+    // Validate all directory blocks and check whether they are physically contiguous.
+    let first_dir_block: u32 = 0u32
+    let is_contiguous: bool = true
+    let di: u64 = 0u64
+    while di < dir_blocks {
+        let map_byte_off: u64 = di * 4u64
+        let map_slot: u64 = map_byte_off >> bshift
+        let map_in_off: u64 = map_byte_off & bmask
+        let mb: u32 = std.bytes.load_u32_le(data, MSF7_SUPERBLOCK_FIXED_LEN + map_slot * 4u64)
+        let db: u32 = std.bytes.load_u32_le(data, (mb.to_u64() << bshift) + map_in_off)
+        if db == 0u32 || db >= sb.num_blocks {
+            fail .BlockOutOfBounds { block: db, num_blocks: sb.num_blocks }
+        }
+        if di == 0u64 {
+            first_dir_block = db
+        } else if db.to_u64() != first_dir_block.to_u64() + di {
+            is_contiguous = false
+        }
+        di += 1u64
+    }
+
+    let dir_contiguous_off: u64 = if is_contiguous && dir_blocks > 0u64 {
+        first_dir_block.to_u64() << bshift
+    } else {
+        NON_CONTIGUOUS_OFF
+    }
+
+    let dir_word_count: u32 = (dir_bytes / 4u64).to_u32()
+    let view: MsfView = MsfView {
+        data,
+        sb,
+        num_streams: 0u32,
+        dir_word_count,
+        dir_contiguous_off,
+    }
+
+    let num_streams: u32 = view.dir_u32_unchecked(0u32)
+    if 1u64 + num_streams.to_u64() > dir_word_count.to_u64() {
+        fail .InvalidDirectory { offset: 0u64 }
+    }
+
+    // Validate the stream table fits inside `num_directory_bytes` and every block ref is in bounds.
+    let total_stream_blocks: u64 = 0u64
+    let si: u32 = 0u32
+    while si < num_streams {
+        let sbytes: u32 = view.dir_u32_unchecked(1u32 + si)
+        if sbytes != NIL_STREAM_SIZE {
+            let nb: u64 = blocks_for_bytes(sbytes.to_u64(), bs, bshift)
+            if nb > sb.num_blocks.to_u64() {
+                fail .InvalidDirectory { offset: (1u64 + si.to_u64()) * 4u64 }
+            }
+            total_stream_blocks += nb
+        }
+        si += 1u32
+    }
+
+    let blocks_start_word: u64 = 1u64 + num_streams.to_u64()
+    if blocks_start_word + total_stream_blocks > dir_word_count.to_u64() {
+        fail .InvalidDirectory { offset: blocks_start_word * 4u64 }
+    }
+
+    MsfView {
+        data,
+        sb,
+        num_streams,
+        dir_word_count,
+        dir_contiguous_off,
+    }
+}
+
+/// Read the `word_idx`-th little-endian `u32` from the logical Stream Directory in O(1),
+/// handling both contiguous fast-path and arbitrary multi-block non-contiguous directories.
+@inline(always)
+priv fn MsfView.dir_u32_unchecked(v: MsfView, word_idx: u32) -> u32 {
+    let byte_off: u64 = word_idx.to_u64() * 4u64
+    if v.dir_contiguous_off != NON_CONTIGUOUS_OFF {
+        return std.bytes.load_u32_le(v.data, v.dir_contiguous_off + byte_off)
+    }
+    let bshift: u64 = v.sb.block_shift.to_u64()
+    let bmask: u64 = v.sb.block_size.to_u64() - 1u64
+    let dir_blk_idx: u64 = byte_off >> bshift
+    let dir_in_off: u64 = byte_off & bmask
+
+    let map_byte_off: u64 = dir_blk_idx * 4u64
+    let map_slot: u64 = map_byte_off >> bshift
+    let map_in_off: u64 = map_byte_off & bmask
+
+    let map_blk: u32 = std.bytes.load_u32_le(v.data, MSF7_SUPERBLOCK_FIXED_LEN + map_slot * 4u64)
+    let dir_blk: u32 = std.bytes.load_u32_le(v.data, (map_blk.to_u64() << bshift) + map_in_off)
+    std.bytes.load_u32_le(v.data, (dir_blk.to_u64() << bshift) + dir_in_off)
+}
+
+/// Access the decoded SuperBlock.
+@inline(always)
+pub fn MsfView.superblock(v: MsfView) -> SuperBlock {
+    v.sb
+}
+
+/// Underlying raw MSF file bytes.
+@inline(always)
+pub fn MsfView.raw_bytes(v: MsfView) -> [u8] {
+    v.data
+}
+
+/// Block size in bytes (`512`, `1024`, `2048`, or `4096`).
+@inline(always)
+pub fn MsfView.block_size(v: MsfView) -> u32 {
+    v.sb.block_size
+}
+
+/// Total number of blocks declared in the SuperBlock.
+@inline(always)
+pub fn MsfView.num_blocks(v: MsfView) -> u32 {
+    v.sb.num_blocks
+}
+
+/// Number of streams declared in the Stream Directory.
+@inline(always)
+pub fn MsfView.num_streams(v: MsfView) -> u32 {
+    v.num_streams
+}
+
+/// Raw byte length of stream `stream_index` (`NIL_STREAM_SIZE` if nil).
+@inline(always)
+pub fn MsfView.stream_size_raw(v: MsfView, stream_index: u32) -> u32 fails { PdbError } {
+    if stream_index >= v.num_streams {
+        fail .StreamNotFound { stream_index }
+    }
+    v.dir_u32_unchecked(1u32 + stream_index)
+}
+
+/// Returns `true` if `stream_index` is present and marked as nil (`0xFFFFFFFF`).
+@inline(always)
+pub fn MsfView.is_nil_stream(v: MsfView, stream_index: u32) -> bool {
+    if stream_index >= v.num_streams {
+        return true
+    }
+    v.dir_u32_unchecked(1u32 + stream_index) == NIL_STREAM_SIZE
+}
+
+/// Resolve the layout (byte length, block count, and directory block-list offset) for `stream_index`.
+///
+/// Performs zero heap allocations.
+pub fn MsfView.stream_layout(v: MsfView, stream_index: u32) -> StreamLayout fails { PdbError } {
+    if stream_index >= v.num_streams {
+        fail .StreamNotFound { stream_index }
+    }
+    let bs: u64 = v.sb.block_size.to_u64()
+    let bshift: u64 = v.sb.block_shift.to_u64()
+
+    let skip_blocks: u64 = 0u64
+    let i: u32 = 0u32
+    while i < stream_index {
+        let sbytes: u32 = v.dir_u32_unchecked(1u32 + i)
+        if sbytes != NIL_STREAM_SIZE {
+            skip_blocks += blocks_for_bytes(sbytes.to_u64(), bs, bshift)
+        }
+        i += 1u32
+    }
+
+    let byte_len: u32 = v.dir_u32_unchecked(1u32 + stream_index)
+    let is_nil: bool = byte_len == NIL_STREAM_SIZE
+    let num_blocks: u32 = if is_nil {
+        0u32
+    } else {
+        blocks_for_bytes(byte_len.to_u64(), bs, bshift).to_u32()
+    }
+    let block_list_word: u32 = (1u64 + v.num_streams.to_u64() + skip_blocks).to_u32()
+
+    StreamLayout {
+        stream_index,
+        byte_len,
+        is_nil,
+        num_blocks,
+        block_list_word,
+    }
+}
+
+/// Read the `idx`-th physical block number belonging to `layout`, validating bounds.
+@inline(always)
+pub fn MsfView.stream_block_at(v: MsfView, layout: StreamLayout, idx: u32) -> u32 fails { PdbError } {
+    if idx >= layout.num_blocks {
+        fail .InvalidDirectory { offset: (layout.block_list_word.to_u64() + idx.to_u64()) * 4u64 }
+    }
+    let blk: u32 = v.dir_u32_unchecked(layout.block_list_word + idx)
+    if blk == 0u32 || blk >= v.sb.num_blocks {
+        fail .BlockOutOfBounds { block: blk, num_blocks: v.sb.num_blocks }
+    }
+    blk
+}
+
+/// Fast-path zero-copy view of `stream_index` when its blocks are physically contiguous.
+///
+/// Returns `.Some(slice)` (with zero copies and zero heap allocations) if the stream is
+/// empty or occupies consecutive blocks `b, b+1, ..., b+k-1`. Returns `.None` if the stream's
+/// blocks are fragmented across non-contiguous blocks. Fails on missing/nil/corrupt streams.
+pub fn MsfView.stream_contiguous(v: MsfView, stream_index: u32) -> Option<[u8]> fails { PdbError } {
+    let layout: StreamLayout = v.stream_layout(stream_index)?
+    if layout.is_nil {
+        fail .StreamNil { stream_index }
+    }
+    if layout.byte_len == 0u32 {
+        return .Some(v.data[0u64..0u64])
+    }
+    let first_blk: u32 = v.stream_block_at(layout, 0u32)?
+    let i: u32 = 1u32
+    while i < layout.num_blocks {
+        let blk: u32 = v.stream_block_at(layout, i)?
+        if blk != first_blk + i {
+            return .None
+        }
+        i += 1u32
+    }
+    let start: u64 = first_blk.to_u64() << v.sb.block_shift.to_u64()
+    let end: u64 = start + layout.byte_len.to_u64()
+    if end > v.data.len() {
+        fail .TruncatedFile {
+            offset: start,
+            needed: layout.byte_len.to_u64(),
+            available: v.data.len() - start,
+        }
+    }
+    .Some(v.data[start..end])
+}
+
+/// Require a zero-copy contiguous slice for `stream_index`, failing with `StreamNotContiguous`
+/// if the stream is fragmented across non-adjacent blocks.
+pub fn MsfView.stream_slice_contiguous(v: MsfView, stream_index: u32) -> [u8] fails { PdbError } {
+    match v.stream_contiguous(stream_index)? {
+        .Some(s) => s,
+        .None => fail .StreamNotContiguous { stream_index },
+    }
+}
+
+/// Zero-allocation iterator yielding contiguous `[u8]` block runs of any MSF stream
+/// (coalescing adjacent physical blocks into single slices).
+@derive(Copy)
+pub struct StreamBlockIter {
+    priv layout: StreamLayout
+    priv next_blk_idx: u32
+    priv remaining_bytes: u64
+}
+
+/// Create a zero-copy block-chunk iterator over `stream_index` (works for both contiguous
+/// and arbitrarily fragmented streams with zero heap allocations).
+pub fn MsfView.stream_chunks(v: MsfView, stream_index: u32) -> StreamBlockIter fails { PdbError } {
+    let layout: StreamLayout = v.stream_layout(stream_index)?
+    if layout.is_nil {
+        fail .StreamNil { stream_index }
+    }
+    StreamBlockIter {
+        layout,
+        next_blk_idx: 0u32,
+        remaining_bytes: layout.byte_len.to_u64(),
+    }
+}
+
+/// Yield the next coalesced `[u8]` slice of stream bytes (zero-copy, zero-alloc).
+pub fn StreamBlockIter.next(mut it: StreamBlockIter, v: MsfView) -> Option<[u8]> fails { PdbError } {
+    if it.remaining_bytes == 0u64 || it.next_blk_idx >= it.layout.num_blocks {
+        return .None
+    }
+    let bs: u64 = v.sb.block_size.to_u64()
+    let bshift: u64 = v.sb.block_shift.to_u64()
+
+    let start_blk: u32 = v.stream_block_at(it.layout, it.next_blk_idx)?
+    let run_blocks: u32 = 1u32
+    while it.next_blk_idx + run_blocks < it.layout.num_blocks {
+        let nb: u32 = v.stream_block_at(it.layout, it.next_blk_idx + run_blocks)?
+        if nb != start_blk + run_blocks {
+            break
+        }
+        run_blocks += 1u32
+    }
+
+    let run_bytes_raw: u64 = run_blocks.to_u64() * bs
+    let take: u64 = if run_bytes_raw < it.remaining_bytes {
+        run_bytes_raw
+    } else {
+        it.remaining_bytes
+    }
+    let off: u64 = start_blk.to_u64() << bshift
+    if off + take > v.data.len() {
+        fail .TruncatedFile {
+            offset: off,
+            needed: take,
+            available: if off < v.data.len() { v.data.len() - off } else { 0u64 },
+        }
+    }
+
+    it.next_blk_idx += run_blocks
+    it.remaining_bytes -= take
+    .Some(v.data[off..off + take])
+}
+
+/// Copy the full contents of `stream_index` into caller-supplied mutable buffer `dst`.
+///
+/// Works for both contiguous and fragmented multi-block streams with **zero heap allocations**.
+/// Returns the exact number of bytes written (`layout.byte_len`).
+pub fn MsfView.read_stream_into(
+    v: MsfView,
+    stream_index: u32,
+    mut dst: [u8],
+) -> u64 fails { PdbError } {
+    let layout: StreamLayout = v.stream_layout(stream_index)?
+    if layout.is_nil {
+        fail .StreamNil { stream_index }
+    }
+    let need: u64 = layout.byte_len.to_u64()
+    if dst.len() < need {
+        fail .BufferTooSmall { needed: need, available: dst.len() }
+    }
+    let written: u64 = 0u64
+    let it: StreamBlockIter = StreamBlockIter {
+        layout,
+        next_blk_idx: 0u32,
+        remaining_bytes: need,
+    }
+    loop {
+        match it.next(v)? {
+            .Some(chunk) => {
+                let n: u64 = chunk.len()
+                let i: u64 = 0u64
+                while i < n {
+                    dst[written + i] = chunk[i]
+                    i += 1u64
+                }
+                written += n
+            },
+            .None => break,
+        }
+    }
+    written
+}
+
+/// Materialize the full contents of `stream_index` into a newly allocated `Vec<u8>`.
+///
+/// Works seamlessly for both contiguous and fragmented multi-block streams.
+pub fn MsfView.read_stream(v: MsfView, stream_index: u32) -> Vec<u8> fails { PdbError } {
+    let layout: StreamLayout = v.stream_layout(stream_index)?
+    if layout.is_nil {
+        fail .StreamNil { stream_index }
+    }
+    let need: u64 = layout.byte_len.to_u64()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(need)
+    let it: StreamBlockIter = StreamBlockIter {
+        layout,
+        next_blk_idx: 0u32,
+        remaining_bytes: need,
+    }
+    loop {
+        match it.next(v)? {
+            .Some(chunk) => {
+                out.push_bytes(chunk)
+            },
+            .None => break,
+        }
+    }
+    out.into_vec()
+}
