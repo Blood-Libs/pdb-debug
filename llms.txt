@@ -1,0 +1,29 @@
+# pdb-debug (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Microsoft Windows PDB / MSF v7.00 & CodeView debug info codec: Stream Directory, PDB Info/GUID, DBI modules, TPI/IPI types, symbols & MsfWriter
+
+- Version: v0.1.0
+- Package name: pdb_debug
+- Install: `blood pkg add github:Blood-Libs/pdb-debug@v0.1.0 --name pdb_debug`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/pdb-debug
+- Docs: https://blood-libs.github.io/pdb-debug/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.130 ms vs Rust 0.204 ms (1.57x Rust/Blood)
+- WASM32: Blood 0.142 ms vs Rust 0.236 ms
+- Native ELF: Blood 169.9 KiB vs Rust 365.2 KiB (-53%)
+- Peak RSS: Blood 1824 KiB vs Rust 2508 KiB (-27%)
+
+## Modules (8 source files, 6412 LOC, 21 pub fn)
+- `dbi.blood` (516 LOC, 1 pub fn, 19 pub types)
+- `error.blood` (56 LOC, 0 pub fn, 1 pub types)
+- `msf.blood` (587 LOC, 4 pub fn, 15 pub types)
+- `pdb.blood` (101 LOC, 0 pub fn, 1 pub types)
+- `pdb_info.blood` (272 LOC, 1 pub fn, 14 pub types)
+- `symbol.blood` (385 LOC, 0 pub fn, 37 pub types)
+- `tpi.blood` (1118 LOC, 12 pub fn, 81 pub types)
+- `writer.blood` (1281 LOC, 3 pub fn, 7 pub types)
