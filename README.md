@@ -1,8 +1,18 @@
 # `pdb_debug` — Pure Blood Zero-Alloc Microsoft PDB / MSF v7.00 & CodeView Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/pdb-debug@v0.1.0 --name pdb_debug` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/pdb-debug/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/pdb-debug/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/pdb-debug@v0.1.0 --name pdb_debug`
+> **Docs & Benchmarks:** [blood-libs.github.io/pdb-debug/](https://blood-libs.github.io/pdb-debug/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Data, Formats & Docs
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.130 ms | 0.204 ms | **Blood 1.57× faster** |
+| WASM32 `Oz` gz | 9.0 KiB | 36.5 KiB | -75% |
+| Native ELF / RSS | 169.9 KiB / 1824 KiB | 365.2 KiB / 2508 KiB | -53% ELF |
+| LLVM Tests | 46/46 passed (0.81s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-allocation binary parser and canonical writer for **Microsoft Windows PDB / MSF v7.00 (Program Database)** debugging symbol files (MSVC / Clang-CL / Rust-Windows) — covering the Multi-Stream File v7.00 container, Stream 1 PDB Info (GUID/Age/Named Streams), Stream 3 DBI (Header/Modules/Section Contributions/Extra Streams), Stream 2 TPI & Stream 4 IPI (CodeView Type/ID Records + `LF_FIELDLIST` + Numeric Leaves), CodeView Symbol Records (`S_*`), and canonical MSF v7.00 serialization — written in pure **Blood `v0.0.26`**, inspired by `willglynn/pdb` (`pdb 0.8.0`).
 
